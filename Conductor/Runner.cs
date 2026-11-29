@@ -125,7 +125,7 @@ namespace Conductor
             float best = float.MaxValue;
             for (int i = 0; i < route.Count; i++)
             {
-                float d = Fuel.Flat(at, Graph.Shared.GetPosition(Platform(route[i].Stop, loco).GetValueOrDefault(loco.LocationF)));
+                float d = Fuel.Flat(at, Center(route[i].Stop));
                 if (d < best)
                 {
                     best = d;
@@ -141,10 +141,23 @@ namespace Conductor
             plan.Tries = 0;
             plan.Loader = "";
             if (AtStation(loco, route[nearest].Stop))
+            {
                 Arrive(loco, plan, route[nearest].Stop);
+            }
+            else if ((nearest == 0 || nearest == route.Count - 1) && ShouldCallAtEnd(loco, route, nearest))
+            {
+                // Positioned near (or on the yard side of) an end station: pull into it first.
+                // Arrive() will set Direction back down the line once it gets there.
+                plan.Direction = nearest == 0 ? -1 : 1;
+                Head(loco, plan, route[nearest].Stop);
+            }
             else
+            {
                 Head(loco, plan, NextFromHere(loco, plan, route));
-            string toward = plan.Direction > 0 ? route.Last().Name : route.First().Name;
+            }
+            string toward = (nearest == 0 || nearest == route.Count - 1) && plan.Station == route[nearest].Id
+                ? (nearest == 0 ? route.Last().Name : route.First().Name)
+                : (plan.Direction > 0 ? route.Last().Name : route.First().Name);
             Journal.Info($"Conductor: {loco.DisplayName} starting near {route[nearest].Name}, going toward {toward}.");
             Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} is running {route.First().Name} to {route.Last().Name}, going toward {toward} first.");
             return null;
@@ -162,7 +175,7 @@ namespace Conductor
                 return "Tick at least one timetable train for this engine to run.";
             Vector3 at = Graph.Shared.GetPosition(loco.LocationF);
             Station nearest = trains.SelectMany(Timetables.Stations).Where(st => st.Closed == null)
-                .OrderBy(st => Fuel.Flat(at, Graph.Shared.GetPosition(Platform(st.Stop, loco).GetValueOrDefault(loco.LocationF)))).FirstOrDefault();
+                .OrderBy(st => Fuel.Flat(at, Center(st.Stop))).FirstOrDefault();
             double from = TimeWeather.Now.TotalSeconds - Timetables.StartLate;
             TT.Train train = nearest != null ? Timetables.NextFrom(plan, nearest.Id, from) : null;
             string startId = nearest?.Id;
@@ -261,9 +274,14 @@ namespace Conductor
                         SendToFuel(loco, plan, loader);
                     }
                     break;
+                case Phase.AtStation:
+                    // If moved away from the station while disabled, carry on from wherever it is now.
+                    PassengerStop wasAt = StationStop(plan);
+                    if (wasAt == null || !AtStation(loco, wasAt))
+                        HeadFromHere(loco, plan, route);
+                    break;
                 case Phase.Layover:
-                    if (!plan.ParkedUp && plan.ParkSpot.Length > 0)
-                        Order(loco, plan, new OrderWaypoint(plan.ParkSpot, null), TurnMph(plan));
+                    ResumeLayover(loco, plan, route);
                     break;
                 case Phase.Meeting:
                     if (!plan.MeetWaiting && plan.MeetSpot.Length > 0)
@@ -274,9 +292,94 @@ namespace Conductor
                     if (plan.TurnStep < steps.Length && IsMove(steps[plan.TurnStep]))
                         IssueStep(loco, plan, steps[plan.TurnStep]);
                     break;
-                // At a station the dwell starts over; leaving sends the train on as usual.
             }
             Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} is enabled again and carrying on.");
+        }
+
+        // Resuming from a layover after Conductor was disabled: if the train was moved away by hand,
+        // pick up from where it is now instead of driving back across the map to yesterday's station.
+        private static void ResumeLayover(BaseLocomotive loco, Plan plan, List<Station> route)
+        {
+            Vector3 at = Graph.Shared.GetPosition(loco.LocationF);
+            Vector3? leftAt = null;
+            if (plan.ParkSpot.Length > 0)
+            {
+                try { leftAt = Graph.Shared.GetPosition(Graph.Shared.ResolveLocationString(plan.ParkSpot)); }
+                catch (Exception) { }
+            }
+            if (!leftAt.HasValue)
+            {
+                PassengerStop was = StationStop(plan);
+                if (was != null)
+                    leftAt = Center(was);
+            }
+            bool moved = leftAt.HasValue && Fuel.Flat(at, leftAt.Value) > 300f;
+            bool stillNight = plan.Timetable ? TimetableLaidUp(plan, out _) : Layover.IsNight(plan);
+            if (!moved)
+            {
+                if (!plan.ParkedUp && plan.ParkSpot.Length > 0)
+                    Order(loco, plan, new OrderWaypoint(plan.ParkSpot, null), TurnMph(plan));
+                return;
+            }
+            plan.ParkSpot = "";
+            if (!stillNight)
+            {
+                plan.LayingUp = false;
+                plan.ParkedUp = false;
+                if (plan.Timetable)
+                {
+                    Station station = route.FirstOrDefault(s => s.Id == plan.Station);
+                    Head(loco, plan, station != null ? station.Stop : route[0].Stop);
+                }
+                else
+                {
+                    HeadFromHere(loco, plan, route);
+                }
+                return;
+            }
+            // Still night, and the player parked it somewhere else: keep it there until morning.
+            plan.ParkedUp = true;
+            if (!plan.Timetable)
+            {
+                int nearest = NearestStation(loco, route);
+                plan.Station = route[nearest].Id;
+                plan.ParkedAt = "near " + route[nearest].Name;
+            }
+        }
+
+        // Starts/resumes heading for the right station from wherever the train currently sits.
+        private static void HeadFromHere(BaseLocomotive loco, Plan plan, List<Station> route)
+        {
+            int nearest = NearestStation(loco, route);
+            if (AtStation(loco, route[nearest].Stop))
+            {
+                Arrive(loco, plan, route[nearest].Stop);
+                return;
+            }
+            if (!plan.Timetable && (nearest == 0 || nearest == route.Count - 1) && ShouldCallAtEnd(loco, route, nearest))
+            {
+                plan.Direction = nearest == 0 ? -1 : 1;
+                Head(loco, plan, route[nearest].Stop);
+                return;
+            }
+            Head(loco, plan, NextFromHere(loco, plan, route));
+        }
+
+        private static int NearestStation(BaseLocomotive loco, List<Station> route)
+        {
+            Vector3 at = Graph.Shared.GetPosition(loco.LocationF);
+            int nearest = 0;
+            float best = float.MaxValue;
+            for (int i = 0; i < route.Count; i++)
+            {
+                float d = Fuel.Flat(at, Center(route[i].Stop));
+                if (d < best)
+                {
+                    best = d;
+                    nearest = i;
+                }
+            }
+            return nearest;
         }
 
         // Turns the train around: it carries on to the station behind it.
@@ -312,13 +415,33 @@ namespace Conductor
                     plan.Status = $"At {Name(route, plan.Station)}; leaving toward {End(route, plan.Direction)}";
                     return;
             }
-            // On the way somewhere (a station, a meet siding, a fuel stop): back to the station behind.
-            int i = route.FindIndex(st => st.Id == plan.Station);
+            if (plan.Phase == Phase.Fueling)
+            {
+                CarLoadTargetLoader loader = Fuel.Find(plan.Loader);
+                if (loader != null)
+                    Fuel.SetLoading(loader, false);
+                _instance?._filling.Remove(loco.id);
+            }
+            // On the way somewhere (a station, a meet siding, a fuel stop): reverse from where the
+            // train actually is along the line, not just relative to a possibly distant plan.Station.
             plan.Direction = -plan.Direction;
-            int back = i < 0 ? -1 : i + plan.Direction;
-            if (i >= 0 && (back < 0 || back >= route.Count))
-                back = i;
-            PassengerStop target = back >= 0 ? route[back].Stop : Next(plan, route, plan.Station);
+            int stretch = StretchOf(loco, route);
+            PassengerStop target;
+            if (stretch >= 0)
+            {
+                int idx = plan.Direction > 0 ? stretch + 1 : stretch;
+                if (route[idx].Id == plan.Station)
+                {
+                    int further = idx + plan.Direction;
+                    if (further >= 0 && further < route.Count)
+                        idx = further;
+                }
+                target = route[idx].Stop;
+            }
+            else
+            {
+                target = Next(plan, route, plan.Station);
+            }
             plan.MeetWith = "";
             plan.MeetSiding = "";
             plan.MeetSpot = "";
@@ -439,12 +562,13 @@ namespace Conductor
                 Head(loco, plan, Next(plan, route, plan.Station));
                 return;
             }
-            // Which end of the platform is the far one is only sure from close by, so aim again then.
+            // Re-aim once close by: the station building may have just loaded, or the train's route
+            // may have changed since it left the last stop. Only re-send if the spot actually moved.
             if (!plan.Aimed && ae.Orders.Waypoint.HasValue && Fuel.Flat(Graph.Shared.GetPosition(loco.LocationF), Center(station.Stop)) < ReAimMeters)
             {
                 plan.Aimed = true;
                 Location? platform = Platform(station.Stop, loco);
-                if (platform != null)
+                if (platform != null && !OurWaypoint(plan, Graph.LocationToString(platform.Value)))
                     Send(loco, plan, platform.Value);
                 return;
             }
@@ -625,7 +749,8 @@ namespace Conductor
                     return;
                 }
             }
-            if (waited < Math.Max(MinDwell, plan.MinStopSeconds) || getting > 0 || (waiting > 0 && !full) || holding)
+            bool fullLeave = !plan.Timetable && seats > 0 && full && getting == 0;
+            if (!fullLeave && (waited < Math.Max(MinDwell, plan.MinStopSeconds) || getting > 0 || (waiting > 0 && !full) || holding))
                 return;
             // The cutoff came while it stood at an end: lay up rather than start a run, unless
             // someone has already boarded.
@@ -1051,7 +1176,11 @@ namespace Conductor
             plan.ParkSpot = "";
             Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} is starting the day's service.");
             Station station = route.FirstOrDefault(s => s.Id == plan.Station);
-            Head(loco, plan, station != null ? station.Stop : route[plan.Direction > 0 ? 0 : route.Count - 1].Stop);
+            PassengerStop startStop = station != null ? station.Stop : route[plan.Direction > 0 ? 0 : route.Count - 1].Stop;
+            int si = route.FindIndex(s => s.Id == startStop.identifier);
+            if (!plan.Timetable && (si == 0 || si == route.Count - 1))
+                plan.Direction = si == 0 ? -1 : 1;
+            Head(loco, plan, startStop);
         }
 
         // Every few seconds on the way to a station: a train coming the other way? Then into a passing
@@ -1290,18 +1419,7 @@ namespace Conductor
                 return StationStop(plan) ?? route[0].Stop;
             Graph graph = Graph.Shared;
             Vector3 front = graph.GetPosition(loco.LocationF), back = graph.GetPosition(loco.LocationR);
-            int best = -1;
-            float bestOff = float.MaxValue;
-            for (int i = 0; i + 1 < route.Count; i++)
-            {
-                Vector3 a = Center(route[i].Stop), b = Center(route[i + 1].Stop);
-                float off = Fuel.Flat(front, a) + Fuel.Flat(front, b) - Fuel.Flat(a, b);
-                if (off < bestOff)
-                {
-                    bestOff = off;
-                    best = i;
-                }
-            }
+            int best = StretchOf(loco, route);
             if (best < 0)
                 return StationStop(plan) ?? Next(plan, route, plan.Station);
             Vector3 from = Center(route[best].Stop), to = Center(route[best + 1].Stop);
@@ -1314,6 +1432,48 @@ namespace Conductor
             Journal.Info($"Conductor: {loco.DisplayName} back on between {route[best].Name} and {route[best + 1].Name}, "
                 + $"going {(plan.Direction > 0 ? "toward " + route[route.Count - 1].Name : "toward " + route[0].Name)}: heading for {next.DisplayName} (was {plan.Station}).");
             return next;
+        }
+
+        // Which adjacent pair of stations (route[i] .. route[i + 1]) the train is closest to being between.
+        private static int StretchOf(BaseLocomotive loco, List<Station> route)
+        {
+            if (route.Count < 2)
+                return -1;
+            Vector3 front = Graph.Shared.GetPosition(loco.LocationF);
+            int best = -1;
+            float bestOff = float.MaxValue;
+            for (int i = 0; i + 1 < route.Count; i++)
+            {
+                Vector3 a = Center(route[i].Stop), b = Center(route[i + 1].Stop);
+                float off = Fuel.Flat(front, a) + Fuel.Flat(front, b) - Fuel.Flat(a, b);
+                if (off < bestOff)
+                {
+                    bestOff = off;
+                    best = i;
+                }
+            }
+            return best;
+        }
+
+        // Whether a train near an end station (0 or route.Count - 1) should pull into that end first
+        // instead of skipping it: true within 1 km or on the yard/far side, unless already moving away.
+        private static bool ShouldCallAtEnd(BaseLocomotive loco, List<Station> route, int endIndex)
+        {
+            Vector3 at = Graph.Shared.GetPosition(loco.LocationF);
+            Vector3 endPos = Center(route[endIndex].Stop);
+            int neighbor = endIndex == 0 ? 1 : route.Count - 2;
+            Vector3 towardLine = Center(route[neighbor].Stop) - endPos;
+            bool beyondEnd = Vector3.Dot(at - endPos, towardLine) < 0f;
+            bool close = Fuel.Flat(at, endPos) < 1000f;
+            if (!beyondEnd && !close)
+                return false;
+            if (Mathf.Abs(loco.velocity) > 0.5f)
+            {
+                Vector3 heading = (at - Graph.Shared.GetPosition(loco.LocationR)) * Mathf.Sign(loco.velocity);
+                if (!beyondEnd && Vector3.Dot(heading, towardLine) > 0f)
+                    return false;
+            }
+            return true;
         }
 
         // Puts the Auto Engineer on waypoints, as Conductor drives by them, if it was in manual,

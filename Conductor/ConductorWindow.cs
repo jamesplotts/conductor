@@ -191,7 +191,7 @@ namespace Conductor
                     var p = new Plan(loco);
                     p.MinStopSeconds = sec;
                 }));
-            section.AddLabel("<size=85%>The train stays at least this long at every stop, even when nobody is getting on or off. Give it longer if another mod loads baggage or mail at stations.</size>");
+            section.AddLabel("<size=85%>The train stays at least this long at every stop, even when nobody is getting on or off (except when all coaches are full outside Timetable Mode). Give it longer if another mod loads baggage or mail at stations.</size>");
 
             // Wait to fill up, per station.
             List<Station> route = Runner.Route(plan);
