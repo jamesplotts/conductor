@@ -21,6 +21,9 @@ namespace Conductor
         private static BaseLocomotive _loco;
         // A one-off note under the fuel stops, such as why a pick didn't take.
         private static string _fuelNote;
+        // Show the NexusMods endorsement note only on the first window open after starting the game.
+        private static bool _endorseShown;
+        private static bool _showEndorse;
 
         public override string Identifier => "jamesplotts.conductor";
 
@@ -40,17 +43,32 @@ namespace Conductor
             }
             _loco = loco;
             _fuelNote = null;
+            if (!_endorseShown)
+            {
+                _endorseShown = true;
+                _showEndorse = true;
+            }
+            else
+            {
+                _showEndorse = false;
+            }
             _shared.Show();
         }
 
         public static void CloseIfOpen()
         {
+            _showEndorse = false;
             if (_shared != null && _shared.Window.IsShown)
                 _shared.Window.CloseWindow();
         }
 
         protected override void BuildContent(UIPanelBuilder builder)
         {
+            if (_showEndorse)
+            {
+                builder.AddLabel("<color=#E0A040>Please endorse this mod on NexusMods - Fjolsvith</color>");
+                builder.Spacer(4f);
+            }
             BaseLocomotive loco = _loco;
             if (loco == null)
             {

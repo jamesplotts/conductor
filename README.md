@@ -38,6 +38,10 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.6 (2026-11-29)
+- Timetable Mode now automatically updates the locomotive's Train Crew Timetable Symbol whenever a train starts or switches to the next train at the end of a run (so the game's UI and other mods see the new symbol right away with full turnaround time to load).
+- Hardened Timetable Mode startup if a train's first station isn't open yet, and stopped outward platform track checks from walking onto purchased-but-unbuilt track or bridges.
+
 ### 0.2.5 (2026-11-29)
 - Reworked station stop targeting to deduce platform geometry, dead ends, approach direction, and leading consist end directly from the track graph (works across any map):
   - Dead-end termini and repair tracks now keep a 5 m clearance before bumpers instead of placing waypoints right on the bumper node.

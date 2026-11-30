@@ -453,7 +453,7 @@ namespace Conductor
                     path.Reason = $"junction {node.id} at {dist:0} m";
                     return path;
                 }
-                if (next == null || !next.GroupEnabled)
+                if (next == null || !next.GroupEnabled || !next.Available)
                 {
                     path.Limit = dist - BumperClearance;
                     path.Reason = $"closed track at {dist:0} m";
@@ -525,7 +525,7 @@ namespace Conductor
                 if (connected.Count != 2 || graph.IsSwitch(node))
                     return walk;
                 TrackSegment next = connected[0] == seg ? connected[1] : connected[0];
-                if (next == null || !next.GroupEnabled || next == startSeg)
+                if (next == null || !next.GroupEnabled || !next.Available || next == startSeg)
                 {
                     walk.DeadEnd = true;
                     return walk;

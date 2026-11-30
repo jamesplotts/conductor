@@ -182,7 +182,7 @@ namespace Conductor
             if (train == null)
             {
                 train = Timetables.Soonest(plan, from);
-                startId = train != null ? Timetables.Stations(train).FirstOrDefault()?.Id : null;
+                startId = train != null ? Timetables.Stations(train).FirstOrDefault(st => st.Closed == null)?.Id : null;
             }
             if (train == null || startId == null)
                 return "None of the ticked timetable trains can be run from here.";
@@ -191,7 +191,7 @@ namespace Conductor
             List<Station> route = Route(plan);
             if (route.Count < 2)
                 return $"Train {train.DisplayStringShort} doesn't call at two open stations.";
-            Station start = route.First(st => st.Id == startId);
+            Station start = route.FirstOrDefault(st => st.Id == startId) ?? route[0];
             plan.Direction = 1;
             plan.Running = true;
             WaypointMode(loco, plan);
@@ -199,6 +199,7 @@ namespace Conductor
             plan.Held = false;
             plan.Tries = 0;
             plan.Loader = "";
+            Timetables.SyncSymbol(loco, train.Name);
             if (AtStation(loco, start.Stop))
                 Arrive(loco, plan, start.Stop);
             else
@@ -256,6 +257,8 @@ namespace Conductor
             List<Station> route = Route(plan);
             if (route.Count < 2)
                 return;
+            if (plan.Timetable && plan.TimetableTrain.Length > 0)
+                Timetables.SyncSymbol(loco, plan.TimetableTrain);
             switch (plan.Phase)
             {
                 case Phase.ToStation:
@@ -522,6 +525,8 @@ namespace Conductor
                     End(loco, "Stopped: fewer than two open stations are picked.");
                 return;
             }
+            if (plan.Timetable && plan.TimetableTrain.Length > 0)
+                Timetables.SyncSymbol(loco, plan.TimetableTrain);
             switch (plan.Phase)
             {
                 case Phase.ToStation:
@@ -650,6 +655,7 @@ namespace Conductor
                     string done = plan.TimetableTrain;
                     plan.TimetableTrain = next.Name;
                     plan.TimetableFrom = after;
+                    Timetables.SyncSymbol(loco, next.Name);
                     route = Route(plan);
                     i = route.FindIndex(s => s.Id == stop.identifier);
                     double? due = Timetables.Departure(plan, stop.identifier);

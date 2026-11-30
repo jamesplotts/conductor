@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Game;
+using Game.Messages;
+using Game.State;
+using Model;
 using Model.Ops;
 using Model.Ops.Timetable;
 using TT = Model.Ops.Timetable.Timetable;
@@ -165,6 +168,37 @@ namespace Conductor
                 return t.DisplayStringShort;
             double? a = Departure(t, s[0].Id);
             return $"{t.DisplayStringShort}: {s[0].Name}{(a.HasValue ? " " + Clock(a.Value) : "")} to {s[s.Count - 1].Name}";
+        }
+
+        // Keeps the engine's Train Crew Timetable Symbol in sync with the timetable train Conductor is
+        // running, so the game's UI and other mods see the new symbol as soon as the train switches.
+        public static void SyncSymbol(BaseLocomotive loco, string symbol)
+        {
+            if (loco == null || string.IsNullOrEmpty(symbol) || !StateManager.IsHost)
+                return;
+            PlayersManager players = StateManager.Shared?.PlayersManager;
+            if (players == null)
+                return;
+            List<Car> train = loco.EnumerateCoupled().ToList();
+            string crewId = !string.IsNullOrEmpty(loco.trainCrewId)
+                ? loco.trainCrewId
+                : train.Select(c => c.trainCrewId).FirstOrDefault(id => !string.IsNullOrEmpty(id));
+            if (string.IsNullOrEmpty(crewId) || !players.TrainCrewForId(crewId, out TrainCrew crew))
+                return;
+            if (crew.TimetableSymbol == symbol)
+                return;
+            // Don't fight over a Train Crew shared by two separate conducted timetable trains.
+            var mine = new HashSet<Car>(train);
+            foreach (BaseLocomotive other in TrainController.Shared?.Cars.OfType<BaseLocomotive>() ?? Enumerable.Empty<BaseLocomotive>())
+            {
+                if (mine.Contains(other) || other.IsInBardo || other.trainCrewId != crewId)
+                    continue;
+                var otherPlan = new Plan(other);
+                if (otherPlan.Running && otherPlan.Enabled && otherPlan.Timetable && otherPlan.TimetableTrain != symbol)
+                    return;
+            }
+            StateManager.ApplyLocal(new RequestSetTrainCrewTimetableSymbol(crewId, symbol));
+            Journal.Info($"Conductor: set {crew.Name}'s timetable symbol to {symbol} for {loco.DisplayName}.");
         }
     }
 }
