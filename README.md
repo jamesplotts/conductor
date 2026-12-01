@@ -38,6 +38,9 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.7 (2026-11-30)
+- Fixed clash with Waypoint Queue 2.2.2+ where Conductor's waypoints were intercepted or canceled before the train could move: Conductor now sends waypoints via `SetOrdersValue` directly, runs the Waypoint Queue guard before issuing the first waypoint on Start, matches all overloads of Waypoint Queue's order/cancel/controller methods across versions, bypasses Waypoint Queue's `AutoEngineerOrdersHelper` prefixes for conducted engines, and resets the guard cleanly on mod unload.
+
 ### 0.2.6 (2026-11-29)
 - Timetable Mode now automatically updates the locomotive's Train Crew Timetable Symbol whenever a train starts or switches to the next train at the end of a run (so the game's UI and other mods see the new symbol right away with full turnaround time to load).
 - Hardened Timetable Mode startup if a train's first station isn't open yet, and stopped outward platform track checks from walking onto purchased-but-unbuilt track or bridges.

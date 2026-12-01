@@ -21,6 +21,7 @@ namespace Conductor
             ConductorWindow.CloseIfOpen();
             Runner.Remove();
             Patcher.Unpatch();
+            WaypointQueueGuard.Forget();
             Log = null;
         }
 

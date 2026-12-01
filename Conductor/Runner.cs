@@ -140,6 +140,8 @@ namespace Conductor
             plan.Held = false;
             plan.Tries = 0;
             plan.Loader = "";
+            WaypointQueueGuard.Setup(Patcher.Harmony);
+            WaypointQueueGuard.Release(loco, plan);
             if (AtStation(loco, route[nearest].Stop))
             {
                 Arrive(loco, plan, route[nearest].Stop);
@@ -199,6 +201,8 @@ namespace Conductor
             plan.Held = false;
             plan.Tries = 0;
             plan.Loader = "";
+            WaypointQueueGuard.Setup(Patcher.Harmony);
+            WaypointQueueGuard.Release(loco, plan);
             Timetables.SyncSymbol(loco, train.Name);
             if (AtStation(loco, start.Stop))
                 Arrive(loco, plan, start.Stop);
@@ -1491,16 +1495,19 @@ namespace Conductor
                 ae.SetOrdersValue(AutoEngineerMode.Waypoint, null, plan.SpeedMph);
         }
 
-        // Gives the Auto Engineer a waypoint, noting it as Conductor's own.
+        // Gives the Auto Engineer a waypoint, noting it as Conductor's own. Calls SetOrdersValue
+        // directly (rather than SetWaypointOrder/SetWaypoint) so waypoint-queue mods don't intercept
+        // Conductor's orders into their own queue.
         private static void Order(BaseLocomotive loco, Plan plan, OrderWaypoint waypoint, int mph)
         {
             plan.Sent = waypoint.LocationString;
-            new AutoEngineerOrdersHelper(loco, new AutoEngineerPersistence(loco.KeyValueObject)).SetWaypointOrder(waypoint, mph);
+            new AutoEngineerOrdersHelper(loco, new AutoEngineerPersistence(loco.KeyValueObject))
+                .SetOrdersValue(AutoEngineerMode.Waypoint, null, mph, null, waypoint);
         }
 
         // Whether the Auto Engineer's waypoint is still the one Conductor gave it (within a couple of
         // meters, should the game tidy the location up).
-        private static bool OurWaypoint(Plan plan, string current)
+        internal static bool OurWaypoint(Plan plan, string current)
         {
             string sent = plan.Sent;
             if (string.IsNullOrEmpty(sent) || current == sent)

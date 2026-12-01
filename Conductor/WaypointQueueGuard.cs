@@ -1,5 +1,7 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using HarmonyLib;
 using Model;
@@ -12,20 +14,37 @@ namespace Conductor
 {
     // Waypoint Queue (PrinceOfPluto's mod, optional) keeps its own queue of waypoints per engine, and
     // looping routes that refill it. When an engine Conductor is driving also has a queue or a route
-    // there, Waypoint Queue sends its own waypoints and Conductor hands the train over. So while
-    // Conductor is driving an engine, Waypoint Queue's add, insert and apply-route calls are refused
-    // for it, and any queue or route it already had is cleared. Other engines are left to Waypoint Queue.
+    // there, Waypoint Queue sends its own waypoints or cancels Conductor's active waypoint. So while
+    // Conductor is driving an engine:
+    // - Waypoint Queue's add, insert and apply-route calls are refused for it.
+    // - Waypoint Queue's AutoEngineerService SendToWaypoint and CancelActiveOrders are skipped for it.
+    // - Waypoint Queue's AutoEngineerOrdersHelper prefixes don't hijack Conductor's orders.
+    // - Any existing queue or route assignment for that engine is cleared without losing Conductor's waypoint.
+    // Other engines are left completely untouched for Waypoint Queue.
     internal static class WaypointQueueGuard
     {
         private static bool _tried;
         private static PropertyInfo _shared;
         private static PropertyInfo _states, _assignments;
         private static MethodInfo _removeState, _removeAssignment;
+        private static readonly FieldInfo HelperLoco = AccessTools.Field(typeof(AutoEngineerOrdersHelper), "_locomotive");
+        private static readonly Dictionary<string, float> _toasted = new Dictionary<string, float>();
 
-        // Waypoint Queue may load after Conductor, so this is done on the first tick, not at load.
+        public static void Forget()
+        {
+            _tried = false;
+            _shared = null;
+            _states = null;
+            _assignments = null;
+            _removeState = null;
+            _removeAssignment = null;
+            _toasted.Clear();
+        }
+
+        // Waypoint Queue may load after Conductor, so this is done on first Start/tick, not at load.
         public static void Setup(Harmony harmony)
         {
-            if (_tried)
+            if (_tried || harmony == null)
                 return;
             _tried = true;
             try
@@ -34,33 +53,56 @@ namespace Conductor
                 Type manager = AccessTools.TypeByName("WaypointQueue.State.ModStateManager");
                 if (controller == null || manager == null)
                     return;
+
+                var hooked = new List<string>();
                 var block = new HarmonyMethod(AccessTools.Method(typeof(WaypointQueueGuard), nameof(Block)));
-                int patched = 0;
-                foreach (string name in new[] { "AddWaypoint", "InsertWaypoint", "AddWaypointsFromRoute" })
+                var keepOurs = new HarmonyMethod(AccessTools.Method(typeof(WaypointQueueGuard), nameof(KeepOurs)));
+                var skipPatch = new HarmonyMethod(AccessTools.Method(typeof(WaypointQueueGuard), nameof(SkipPatchForConducted)));
+
+                // Block adding/inserting/applying routes across all overloads.
+                var blockNames = new HashSet<string> { "AddWaypoint", "InsertWaypoint", "AddWaypointsFromRoute" };
+                foreach (MethodInfo m in AccessTools.GetDeclaredMethods(controller))
                 {
-                    MethodInfo m = AccessTools.Method(controller, name);
-                    if (m != null && m.GetParameters().Length > 0 && typeof(BaseLocomotive).IsAssignableFrom(m.GetParameters()[0].ParameterType))
+                    if (!blockNames.Contains(m.Name) || !HasLocoParam(m))
+                        continue;
+                    harmony.Patch(m, prefix: block);
+                    hooked.Add(controller.Name + "." + m.Name);
+                }
+
+                // Scan the WaypointQueue assembly so renamed namespaces or added overloads/optional
+                // parameters in newer WPQ versions (e.g. 2.2.2+) are still caught cleanly.
+                Type[] allTypes;
+                try { allTypes = controller.Assembly.GetTypes(); }
+                catch (ReflectionTypeLoadException ex) { allTypes = ex.Types.Where(t => t != null).ToArray(); }
+
+                var orderNames = new HashSet<string> { "CancelActiveOrders", "SendToWaypoint" };
+                foreach (Type t in allTypes)
+                {
+                    if (t.IsInterface)
+                        continue;
+                    foreach (MethodInfo m in AccessTools.GetDeclaredMethods(t))
                     {
-                        harmony.Patch(m, prefix: block);
-                        patched++;
+                        if (m.IsAbstract || m.IsGenericMethod)
+                            continue;
+                        if (orderNames.Contains(m.Name) && HasLocoParam(m))
+                        {
+                            harmony.Patch(m, prefix: keepOurs);
+                            hooked.Add(t.Name + "." + m.Name);
+                        }
+                        else if (t.Name.Contains("AutoEngineerOrdersHelper") && m.ReturnType == typeof(bool) && m.Name.EndsWith("Prefix") && HasLocoParam(m))
+                        {
+                            harmony.Patch(m, prefix: skipPatch);
+                            hooked.Add(t.Name + "." + m.Name);
+                        }
                     }
                 }
+
                 _shared = AccessTools.Property(manager, "Shared");
                 _states = AccessTools.Property(manager, "LocoWaypointStates");
                 _assignments = AccessTools.Property(manager, "RouteAssignments");
                 _removeState = AccessTools.Method(manager, "RemoveLocoWaypointState", new[] { typeof(string) });
                 _removeAssignment = AccessTools.Method(manager, "RemoveRouteAssignment", new[] { typeof(string) });
-                // Waypoint Queue cancels an engine's current waypoint whenever it drops that engine's
-                // queue, which it does on its own once a queue is empty (an open Waypoint Queue window
-                // can leave one behind). For an engine Conductor is driving, that waypoint is Conductor's.
-                Type service = AccessTools.TypeByName("WaypointQueue.Services.AutoEngineerService");
-                MethodInfo cancel = service != null ? AccessTools.Method(service, "CancelActiveOrders") : null;
-                if (cancel != null && cancel.GetParameters().Length == 1 && typeof(BaseLocomotive).IsAssignableFrom(cancel.GetParameters()[0].ParameterType))
-                {
-                    harmony.Patch(cancel, prefix: new HarmonyMethod(AccessTools.Method(typeof(WaypointQueueGuard), nameof(KeepOurs))));
-                    patched++;
-                }
-                Journal.Info($"Conductor: Waypoint Queue found; it can't give orders to engines Conductor is driving or cancel theirs ({patched} of 4 hooks).");
+                Journal.Info($"Conductor: Waypoint Queue found; hooked {hooked.Count} methods ({string.Join(", ", hooked)}).");
             }
             catch (Exception ex)
             {
@@ -68,9 +110,27 @@ namespace Conductor
             }
         }
 
+        private static bool HasLocoParam(MethodInfo m) => m.GetParameters().Any(p =>
+            typeof(BaseLocomotive).IsAssignableFrom(p.ParameterType)
+            || typeof(AutoEngineerOrdersHelper).IsAssignableFrom(p.ParameterType));
+
+        private static BaseLocomotive FindLocomotive(object[] args)
+        {
+            if (args == null)
+                return null;
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] is BaseLocomotive loco)
+                    return loco;
+                if (args[i] is AutoEngineerOrdersHelper helper && HelperLoco != null)
+                    return HelperLoco.GetValue(helper) as BaseLocomotive;
+            }
+            return null;
+        }
+
         private static bool Block(object[] __args)
         {
-            var loco = __args.Length > 0 ? __args[0] as BaseLocomotive : null;
+            BaseLocomotive loco = FindLocomotive(__args);
             if (!Conducted.Is(loco))
                 return true;
             // Once in a while per engine: Waypoint Queue retries a looping route every tick.
@@ -83,12 +143,20 @@ namespace Conductor
             return false;
         }
 
-        private static readonly System.Collections.Generic.Dictionary<string, float> _toasted = new System.Collections.Generic.Dictionary<string, float>();
+        private static bool KeepOurs(object[] __args) => !Conducted.Is(FindLocomotive(__args));
 
-        private static bool KeepOurs(object[] __args) => !Conducted.Is(__args.Length > 0 ? __args[0] as BaseLocomotive : null);
+        // Lets Railroader's own AutoEngineerOrdersHelper methods run untouched for conducted engines
+        // without Waypoint Queue's Harmony prefixes hijacking them into a queue.
+        private static bool SkipPatchForConducted(object[] __args, ref bool __result)
+        {
+            if (!Conducted.Is(FindLocomotive(__args)))
+                return true;
+            __result = true;
+            return false;
+        }
 
         // Clears any Waypoint Queue queue or route for an engine Conductor is driving, keeping
-        // Conductor's own waypoint (clearing the queue makes Waypoint Queue cancel the current one).
+        // Conductor's own waypoint (clearing the queue may make Waypoint Queue try to cancel the current one).
         public static void Release(BaseLocomotive loco, Plan plan)
         {
             if (_shared == null)
@@ -103,7 +171,8 @@ namespace Conductor
                 if (!queued && !routed)
                     return;
                 var ae = new AutoEngineerOrdersHelper(loco, new AutoEngineerPersistence(loco.KeyValueObject));
-                OrderWaypoint? keep = ae.Mode == AutoEngineerMode.Waypoint && ae.Orders.Waypoint.HasValue && ae.Orders.Waypoint.Value.LocationString == plan.Sent
+                OrderWaypoint? keep = ae.Mode == AutoEngineerMode.Waypoint && ae.Orders.Waypoint.HasValue
+                    && Runner.OurWaypoint(plan, ae.Orders.Waypoint.Value.LocationString)
                     ? ae.Orders.Waypoint : null;
                 int mph = ae.Orders.MaxSpeedMph;
                 if (routed)
@@ -114,7 +183,7 @@ namespace Conductor
                 {
                     var after = new AutoEngineerOrdersHelper(loco, new AutoEngineerPersistence(loco.KeyValueObject));
                     if (!after.Orders.Waypoint.HasValue)
-                        after.SetWaypointOrder(keep.Value, mph);
+                        after.SetOrdersValue(AutoEngineerMode.Waypoint, null, mph, null, keep.Value);
                 }
                 Journal.Info($"Conductor: {loco.DisplayName} had Waypoint Queue {(queued && routed ? "waypoints and a route" : queued ? "waypoints" : "a route")}; cleared them so they don't take over.");
             }
