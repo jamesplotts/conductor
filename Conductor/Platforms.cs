@@ -112,6 +112,12 @@ namespace Conductor
             float overshoot = approach.Overshoot;
             float tailNonCoach = approach.TailNonCoach;
             OutwardPath past = WalkOutward(graph, chain, overshoot + BumperClearance);
+            // If non-passenger cars ahead of the coaches (e.g. mixed train boxcars, baggage, double-header)
+            // are too long to get the first coach onto the platform before a facing switch, cross that
+            // switch along the open main route so the coaches can actually reach the platform.
+            float minReach = overshoot > 0f ? overshoot + Mathf.Min(8f, total * 0.5f) : 0f;
+            if (overshoot > 0f && total + past.Limit < minReach && past.HitFacingSwitch)
+                past = WalkOutward(graph, chain, overshoot + BumperClearance, minReach - total);
 
             float inset = Mathf.Min(5f, total / 4f);
             float minBackoff = -Mathf.Min(BumperClearance, total / 2f);
@@ -406,11 +412,13 @@ namespace Conductor
             // Maximum safe distance past `far` (may be negative when a bumper or facing switch is right at `far`).
             public float Limit;
             public string Reason;
+            public bool HitFacingSwitch;
         }
 
-        private static OutwardPath WalkOutward(Graph graph, SpanChain chain, float need)
+        private static OutwardPath WalkOutward(Graph graph, SpanChain chain, float need, float crossFacingUntil = 0f)
         {
             var path = new OutwardPath { Limit = need, Reason = "open track" };
+            var crossed = new List<string>();
             SpanPiece last = chain.Last;
             TrackSegment seg = last.Segment;
             TrackNode node = last.Exit;
@@ -419,15 +427,21 @@ namespace Conductor
                 path.Pieces.Add((last.Enter, seg, last.EndDist, rem));
             float dist = rem;
 
+            string WithCrossed(string reason) =>
+                crossed.Count > 0 ? $"{reason}, crossed facing switch {string.Join(", ", crossed)}" : reason;
+
             for (int guard = 0; guard < 200; guard++)
             {
                 if (dist >= need)
+                {
+                    path.Reason = WithCrossed(path.Reason);
                     return path;
+                }
                 IReadOnlyList<TrackSegment> connected = graph.SegmentsConnectedTo(node);
                 if (connected == null || connected.Count <= 1 || graph.NodeIsDeadEnd(node, out _))
                 {
                     path.Limit = dist - BumperClearance;
-                    path.Reason = $"bumper at {dist:0} m";
+                    path.Reason = WithCrossed($"bumper at {dist:0} m");
                     return path;
                 }
                 TrackSegment next;
@@ -435,13 +449,25 @@ namespace Conductor
                 {
                     if (seg == enter)
                     {
-                        // Facing points: stop short of the switch so the engine never runs over it.
-                        path.Limit = dist - FacingSwitchClearance;
-                        path.Reason = $"facing switch {node.id} at {dist:0} m";
-                        return path;
+                        if (dist - FacingSwitchClearance < crossFacingUntil)
+                        {
+                            crossed.Add(node.id);
+                            next = OpenOnwardFromPoints(graph, node, enter);
+                        }
+                        else
+                        {
+                            // Facing points: stop short of the switch so the engine never runs over it.
+                            path.Limit = dist - FacingSwitchClearance;
+                            path.HitFacingSwitch = true;
+                            path.Reason = WithCrossed($"facing switch {node.id} at {dist:0} m");
+                            return path;
+                        }
                     }
-                    // Trailing switch: only one way out (enter).
-                    next = enter;
+                    else
+                    {
+                        // Trailing switch: only one way out (enter).
+                        next = enter;
+                    }
                 }
                 else if (connected.Count == 2)
                 {
@@ -450,13 +476,13 @@ namespace Conductor
                 else
                 {
                     path.Limit = dist - FacingSwitchClearance;
-                    path.Reason = $"junction {node.id} at {dist:0} m";
+                    path.Reason = WithCrossed($"junction {node.id} at {dist:0} m");
                     return path;
                 }
                 if (next == null || !next.GroupEnabled || !next.Available)
                 {
                     path.Limit = dist - BumperClearance;
-                    path.Reason = $"closed track at {dist:0} m";
+                    path.Reason = WithCrossed($"closed track at {dist:0} m");
                     return path;
                 }
                 float nextLen = next.GetLength();
@@ -465,7 +491,22 @@ namespace Conductor
                 seg = next;
                 node = next.GetOtherNode(node);
             }
+            path.Reason = WithCrossed(path.Reason);
             return path;
+        }
+
+        // Main/priority branch out of a facing switch when open, falling back to the other branch if
+        // the preferred one is on closed/unbuilt track.
+        private static TrackSegment OpenOnwardFromPoints(Graph graph, TrackNode node, TrackSegment enter)
+        {
+            TrackSegment preferred = Wyes.OnwardFromPoints(graph, node, enter);
+            if (preferred != null && preferred.GroupEnabled && preferred.Available)
+                return preferred;
+            graph.SegmentsReachableFrom(enter, enter.EndForNode(node), out TrackSegment normal, out TrackSegment reversed);
+            TrackSegment other = preferred == normal ? reversed : normal;
+            if (other != null && other.GroupEnabled && other.Available)
+                return other;
+            return preferred;
         }
 
         private static Location PointAt(SpanChain chain, OutwardPath past, float distanceFromNear)

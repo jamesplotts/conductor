@@ -140,6 +140,7 @@ namespace Conductor
             plan.Held = false;
             plan.Tries = 0;
             plan.Loader = "";
+            plan.TurnBeforeBoard = false;
             WaypointQueueGuard.Setup(Patcher.Harmony);
             WaypointQueueGuard.Release(loco, plan);
             if (AtStation(loco, route[nearest].Stop))
@@ -201,6 +202,7 @@ namespace Conductor
             plan.Held = false;
             plan.Tries = 0;
             plan.Loader = "";
+            plan.TurnBeforeBoard = false;
             WaypointQueueGuard.Setup(Patcher.Harmony);
             WaypointQueueGuard.Release(loco, plan);
             Timetables.SyncSymbol(loco, train.Name);
@@ -218,6 +220,7 @@ namespace Conductor
         {
             var plan = new Plan(loco);
             plan.TurnHold = false;
+            plan.TurnBeforeBoard = false;
             if (plan.Phase == Phase.Fueling)
             {
                 CarLoadTargetLoader loader = Fuel.Find(plan.Loader);
@@ -285,7 +288,10 @@ namespace Conductor
                     // If moved away from the station while disabled, carry on from wherever it is now.
                     PassengerStop wasAt = StationStop(plan);
                     if (wasAt == null || !AtStation(loco, wasAt))
+                    {
+                        plan.TurnBeforeBoard = false;
                         HeadFromHere(loco, plan, route);
+                    }
                     break;
                 case Phase.Layover:
                     ResumeLayover(loco, plan, route);
@@ -418,6 +424,11 @@ namespace Conductor
                     return;
                 case Phase.AtStation:
                     plan.Direction = -plan.Direction;
+                    if (plan.TurnBeforeBoard)
+                    {
+                        plan.TurnBeforeBoard = false;
+                        SetDestinations(loco, Ahead(plan, route, plan.Station));
+                    }
                     Journal.Info($"Conductor: {loco.DisplayName} Turn Back: it'll leave {Name(route, plan.Station)} toward {End(route, plan.Direction)}.");
                     plan.Status = $"At {Name(route, plan.Station)}; leaving toward {End(route, plan.Direction)}";
                     return;
@@ -454,6 +465,7 @@ namespace Conductor
             plan.MeetSpot = "";
             plan.MeetWaiting = false;
             plan.Loader = "";
+            plan.TurnBeforeBoard = false;
             Journal.Info($"Conductor: {loco.DisplayName} Turn Back: heading back to {target.DisplayName}, then on toward {End(route, plan.Direction)}.");
             Head(loco, plan, target);
         }
@@ -495,7 +507,10 @@ namespace Conductor
                 plan.TurnMoves = null;
                 plan.Turned = false;
                 plan.TurnPending = true;
-                Leave(loco, plan, Route(plan));
+                if (plan.TurnBeforeBoard)
+                    TryTurnBeforeBoard(loco, plan, Route(plan));
+                else
+                    Leave(loco, plan, Route(plan));
                 return;
             }
             WaypointQueueGuard.Setup(Patcher.Harmony);
@@ -568,6 +583,7 @@ namespace Conductor
             if (station == null)
             {
                 // The station was unpicked on the way: go on to the next one.
+                plan.TurnBeforeBoard = false;
                 Head(loco, plan, Next(plan, route, plan.Station));
                 return;
             }
@@ -613,15 +629,17 @@ namespace Conductor
 
         private static void Arrive(BaseLocomotive loco, Plan plan, PassengerStop stop)
         {
+            bool returnedFromTurn = plan.TurnBeforeBoard && plan.Station == stop.identifier;
             plan.Phase = Phase.AtStation;
             plan.Station = stop.identifier;
             plan.Since = TimeWeather.Now.TotalSeconds;
             plan.Tries = 0;
-            plan.Turned = false;
+            plan.TurnBeforeBoard = false;
+            plan.Turned = returnedFromTurn;
             plan.Parked = false;
             if (plan.Timetable)
             {
-                ArriveTimetable(loco, plan, stop);
+                ArriveTimetable(loco, plan, stop, returnedFromTurn);
                 return;
             }
             List<Station> route = Route(plan);
@@ -633,6 +651,13 @@ namespace Conductor
                 plan.Direction = -1;
             // The last run's done: at an end of the line after the cutoff, everyone off and nobody on.
             plan.LayingUp = plan.LayUp && (i == 0 || i == route.Count - 1) && Layover.IsNight(plan);
+            if (!returnedFromTurn && NeedsEndTurn(loco, plan, stop, route))
+            {
+                plan.TurnBeforeBoard = true;
+                SetDestinations(loco, new List<string>());
+                plan.Status = $"At {stop.DisplayName}: unloading before turning";
+                return;
+            }
             // Board passengers for the stations ahead.
             SetDestinations(loco, plan.LayingUp ? new List<string>() : Ahead(plan, route, stop.identifier));
             plan.Status = $"At {stop.DisplayName}";
@@ -645,12 +670,12 @@ namespace Conductor
 
         // Timetable mode: at the last stop of a train, take up the next ticked train that leaves from
         // here; board passengers for the stations still ahead on the train being run.
-        private static void ArriveTimetable(BaseLocomotive loco, Plan plan, PassengerStop stop)
+        private static void ArriveTimetable(BaseLocomotive loco, Plan plan, PassengerStop stop, bool returnedFromTurn)
         {
             plan.Direction = 1;
             List<Station> route = Route(plan);
             int i = route.FindIndex(s => s.Id == stop.identifier);
-            if (i < 0 || i == route.Count - 1)
+            if (!returnedFromTurn && (i < 0 || i == route.Count - 1))
             {
                 double after = NextAfter(plan, stop.identifier);
                 TT.Train next = Timetables.NextFrom(plan, stop.identifier, after, plan.TimetableTrain);
@@ -670,8 +695,47 @@ namespace Conductor
             bool more = i >= 0 && i < route.Count - 1;
             double? dep = more ? Timetables.Departure(plan, stop.identifier) : null;
             plan.LayingUp = plan.LayUp && i == 0 && dep.HasValue && dep.Value - TimeWeather.Now.TotalSeconds > TimetableLayUpGap;
+            if (!returnedFromTurn && more && NeedsEndTurn(loco, plan, stop, route))
+            {
+                plan.TurnBeforeBoard = true;
+                SetDestinations(loco, new List<string>());
+                plan.Status = $"At {stop.DisplayName}: unloading before turning";
+                return;
+            }
             SetDestinations(loco, plan.LayingUp || !more ? new List<string>() : route.Skip(i + 1).Select(s => s.Id).ToList());
             plan.Status = $"At {stop.DisplayName}";
+        }
+
+        // Whether arriving at an end station should unload first, turn empty on its wye/loop, and pull
+        // back into the platform before boarding passengers for the return run.
+        private static bool NeedsEndTurn(BaseLocomotive loco, Plan plan, PassengerStop stop, List<Station> route)
+        {
+            if (!plan.TurnOnWyes || plan.LayingUp)
+                return false;
+            int i = route.FindIndex(s => s.Id == stop.identifier);
+            bool atEnd = plan.Timetable ? i == 0 : (i == 0 || i == route.Count - 1);
+            if (!atEnd)
+                return false;
+            PassengerStop next = Next(plan, route, stop.identifier);
+            if (next == null)
+                return false;
+            Graph graph = Graph.Shared;
+            Location? platform = Platform(next, loco);
+            if (platform == null)
+                return false;
+            Vector3 toward = graph.GetPosition(platform.Value);
+            List<Car> train = loco.EnumerateCoupled().ToList();
+            Vector3 endA = graph.GetPosition(train[0].LocationFor(Car.LogicalEnd.A));
+            Vector3 endB = graph.GetPosition(train[train.Count - 1].LocationFor(Car.LogicalEnd.B));
+            Vector3 front = graph.GetPosition(loco.LocationF), back = graph.GetPosition(loco.LocationR);
+            Vector3 farEnd = Fuel.Flat(endA, front) > Fuel.Flat(endB, front) ? endA : endB;
+            bool atFront = Fuel.Flat(front, toward) < Fuel.Flat(farEnd, toward);
+            bool facing = Fuel.Flat(front, toward) < Fuel.Flat(back, toward);
+            if (atFront && facing)
+                return false;
+            if (!facing && !Wyes.All().Any(w => w.StopId == stop.identifier && Fuel.Flat(w.Center, front) < 3000f))
+                return false;
+            return true;
         }
 
         // At the end of a timetable train's run, the next train must be due away no earlier than this
@@ -720,6 +784,16 @@ namespace Conductor
                 if (waited < Math.Max(MinDwell, plan.MinStopSeconds) || aboard > 0)
                     return;
                 StartLayover(loco, plan, stop);
+                return;
+            }
+            if (plan.TurnBeforeBoard)
+            {
+                plan.Status = getting > 0
+                    ? $"At {stop.DisplayName}: {getting.Pluralize("passenger")} getting off before turning"
+                    : $"At {stop.DisplayName}: turning before boarding";
+                if (waited < MinDwell || getting > 0)
+                    return;
+                TryTurnBeforeBoard(loco, plan, route);
                 return;
             }
             int seated = coaches.Sum(c => (c.GetPassengerMarker() ?? PassengerMarker.Empty()).TotalPassengers);
@@ -778,6 +852,52 @@ namespace Conductor
             if (full && waiting > 0)
                 Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} is full ({seated} of {seats} seats) leaving {stop.DisplayName}; {waiting.Pluralize("passenger")} left waiting. Another coach would carry them.");
             Leave(loco, plan, route);
+        }
+
+        // After unloading at an end station, turn empty before pulling back in to board.
+        private void TryTurnBeforeBoard(BaseLocomotive loco, Plan plan, List<Station> route)
+        {
+            PassengerStop here = route.FirstOrDefault(s => s.Id == plan.Station)?.Stop;
+            PassengerStop next = Next(plan, route, plan.Station);
+            if (here == null || next == null)
+            {
+                plan.TurnBeforeBoard = false;
+                plan.Turned = true;
+                return;
+            }
+            plan.Turned = true;
+            string note = StartTurn(loco, plan, next, out bool noWyeHere);
+            Journal.Info($"Conductor: {loco.DisplayName} pre-boarding wye check at {here.DisplayName}: {(note == null ? "turning" : noWyeHere ? "no wye here, turn pending" : note.Length == 0 ? "no turn needed" : note)}.");
+            if (note == null)
+            {
+                plan.TurnPending = false;
+                return;
+            }
+            plan.TurnBeforeBoard = false;
+            plan.Parked = false;
+            if (noWyeHere)
+            {
+                if (!plan.TurnPending)
+                    Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} has no wye at {here.DisplayName}; it'll turn at the next station that has one.");
+                plan.TurnPending = true;
+            }
+            else
+            {
+                plan.TurnPending = false;
+                if (note.Length > 0)
+                    Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} {note}");
+            }
+            if (AtStation(loco, here))
+            {
+                plan.Since = TimeWeather.Now.TotalSeconds;
+                SetDestinations(loco, Ahead(plan, route, here.identifier));
+                plan.Status = $"At {here.DisplayName}";
+            }
+            else
+            {
+                plan.TurnBeforeBoard = true;
+                Head(loco, plan, here);
+            }
         }
 
         // Done at a station: refuel first if the engine is low, then on to the next station.
@@ -970,7 +1090,10 @@ namespace Conductor
                     plan.Parked = true;
                     plan.Turned = false;
                     plan.TurnPending = true;
-                    Leave(loco, plan, route);
+                    if (plan.TurnBeforeBoard)
+                        TryTurnBeforeBoard(loco, plan, route);
+                    else
+                        Leave(loco, plan, route);
                     return;
                 }
                 plan.TurnStep = next;
@@ -986,6 +1109,19 @@ namespace Conductor
                 Vector3 toward = Graph.Shared.GetPosition(platform.Value);
                 bool facing = Fuel.Flat(Graph.Shared.GetPosition(loco.LocationF), toward) < Fuel.Flat(Graph.Shared.GetPosition(loco.LocationR), toward);
                 Journal.Info($"Conductor: {loco.DisplayName} turn done; engine {(facing ? "faces" : "does NOT face")} {after.DisplayName}.");
+            }
+            if (plan.TurnBeforeBoard)
+            {
+                PassengerStop here = route.FirstOrDefault(s => s.Id == plan.Station)?.Stop;
+                if (here != null)
+                {
+                    if (AtStation(loco, here))
+                        Arrive(loco, plan, here);
+                    else
+                        Head(loco, plan, here);
+                    return;
+                }
+                plan.TurnBeforeBoard = false;
             }
             Leave(loco, plan, route);
         }
@@ -1573,7 +1709,9 @@ namespace Conductor
             plan.Since = TimeWeather.Now.TotalSeconds;
             plan.Aimed = false;
             Send(loco, plan, platform.Value);
-            plan.Status = $"Heading for {stop.DisplayName}{(Platforms.LastWasSiding ? " (siding)" : "")}";
+            plan.Status = plan.TurnBeforeBoard
+                ? $"Returning to {stop.DisplayName} to board{(Platforms.LastWasSiding ? " (siding)" : "")}"
+                : $"Heading for {stop.DisplayName}{(Platforms.LastWasSiding ? " (siding)" : "")}";
         }
 
         private static void Send(BaseLocomotive loco, Plan plan, Location location, int? mph = null)

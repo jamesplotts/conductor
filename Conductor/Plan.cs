@@ -161,6 +161,8 @@ namespace Conductor
         public bool Parked { get => _p["parked"].BoolValue; set => _p["parked"] = Value.Bool(value); }
         // Whether the train has turned at the station it's at.
         public bool Turned { get => _p["turned"].BoolValue; set => _p["turned"] = Value.Bool(value); }
+        // Turning at an end station before boarding: unload, turn empty, then pull back in to board.
+        public bool TurnBeforeBoard { get => _p["turnBeforeBoard"].BoolValue; set => _p["turnBeforeBoard"] = Value.Bool(value); }
 
         // A meet: the train waited for, the passing siding's segments, where to stop (empty to stop
         // where it is), whether it's stopped and waiting, and the last train it couldn't meet.
