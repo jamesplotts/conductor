@@ -181,8 +181,8 @@ namespace Conductor
             float pNear = back.Length;
             float pFar = pNear + chain.Length;
             float sidingLen = pFar + fwd.Length;
-            float clearLo = Wyes.Clearance + length;
-            float clearHi = sidingLen - Wyes.Clearance;
+            float clearLo = Wyes.ClearanceAt(graph, back.End) + length;
+            float clearHi = sidingLen - Wyes.ClearanceAt(graph, fwd.End);
 
             float overshoot = approach.Overshoot;
             float tailNonCoach = approach.TailNonCoach;
@@ -825,7 +825,8 @@ namespace Conductor
             {
                 EndA = towardA.End,
                 EndB = towardB.End,
-                Room = towardA.Length + towardB.Length - segment.GetLength() - 2f * Wyes.Clearance,
+                Room = towardA.Length + towardB.Length - segment.GetLength()
+                    - Wyes.ClearanceAt(graph, towardA.End) - Wyes.ClearanceAt(graph, towardB.End),
                 Score = diverging * 2 - segment.priority,
             };
         }

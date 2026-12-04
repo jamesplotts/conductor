@@ -50,9 +50,25 @@ namespace Conductor
 
     internal static class Wyes
     {
-        // Keep this far from a switch's points so nothing fouls it, in meters: 100 feet. Any closer
-        // and a car standing there blocks a train going through the switch the other way.
+        // Fallback clearance from a switch's points, in meters (100 feet). On the diverging side of a
+        // switch, prefer ClearanceAt so shallow or curved turnouts get their actual fouling distance.
         public const float Clearance = 30.5f;
+
+        // How far clear of a switch to stay on its diverging side so nothing fouls it or triggers Auto
+        // Engineer's fouling-point check (which adds 10 m on top of CalculateFoulingDistance).
+        public static float ClearanceAt(Graph graph, TrackNode node)
+        {
+            if (graph == null || node == null || !graph.IsSwitch(node))
+                return Clearance;
+            try
+            {
+                return Mathf.Max(Clearance, graph.CalculateFoulingDistance(node) + 15f);
+            }
+            catch (System.Exception)
+            {
+                return Clearance;
+            }
+        }
 
         private static List<Wye> _found;
         private static float _foundAt;
@@ -375,6 +391,41 @@ namespace Conductor
             .Where(s => s.TrackSpans.Any(t => t != null))
             .OrderBy(s => Fuel.Flat(s.TrackSpans.First(t => t != null).GetCenterPoint(), at))
             .FirstOrDefault();
+
+        // A point this far from the start of an ordered chain of segments (each with the node it's
+        // entered from), staying strictly on the chain regardless of how intermediate switches lie.
+        public static Location AlongFront(List<(TrackNode from, TrackSegment segment)> steps, float fromStart)
+        {
+            float remaining = Mathf.Max(0f, fromStart);
+            for (int i = 0; i < steps.Count; i++)
+            {
+                (TrackNode enter, TrackSegment segment) = steps[i];
+                float length = segment.GetLength();
+                if (remaining <= length || i == steps.Count - 1)
+                    return new Location(segment, Mathf.Clamp(remaining, 0f, length), segment.EndForNode(enter));
+                remaining -= length;
+            }
+            var first = steps[0];
+            return new Location(first.segment, 0f, first.segment.EndForNode(first.from));
+        }
+
+        // A point this far back from the end of an ordered chain of segments (each with the node it's
+        // entered from), staying strictly on the chain regardless of how intermediate switches lie.
+        public static Location AlongBack(List<(TrackNode from, TrackSegment segment)> steps, float fromEnd)
+        {
+            float remaining = Mathf.Max(0f, fromEnd);
+            for (int i = steps.Count - 1; i >= 0; i--)
+            {
+                (TrackNode enter, TrackSegment segment) = steps[i];
+                TrackNode exit = segment.GetOtherNode(enter);
+                float length = segment.GetLength();
+                if (remaining <= length || i == 0)
+                    return new Location(segment, Mathf.Clamp(remaining, 0f, length), segment.EndForNode(exit));
+                remaining -= length;
+            }
+            var last = steps[steps.Count - 1];
+            return new Location(last.segment, 0f, last.segment.EndForNode(last.segment.GetOtherNode(last.from)));
+        }
 
         // A point on the track, this far out from a node along a segment and on past it.
         public static Location Along(Graph graph, TrackNode node, TrackSegment segment, float distance)

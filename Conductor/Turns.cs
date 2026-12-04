@@ -16,9 +16,10 @@ namespace Conductor
         public TrackNode X, Y;
         // Each switch's outward track (away from the loop).
         public TrackSegment XOut, YOut;
-        // For pulling a train in: the standing track's first segment out of X and last into Y, how
-        // much train it holds clear of both switches, and its route priority (a siding's is lower).
-        public TrackSegment AtX, AtY;
+        // For pulling a train in: the standing track's ordered segments from X to Y, its total length,
+        // how much train it holds clear of both switches, and its route priority (a siding's is lower).
+        public List<(TrackNode from, TrackSegment segment)> TrackSteps;
+        public float TrackLength;
         public HashSet<TrackSegment> Track;
         public float Room;
         public int Priority;
@@ -27,7 +28,18 @@ namespace Conductor
         public float AroundLength;
 
         public Vector3 Center => (X.Position + Y.Position) / 2f;
-        public float AroundRoom => AroundLength - 2f * Wyes.Clearance;
+        public float AroundRoom(Graph graph) => AroundLength - Wyes.ClearanceAt(graph, X) - Wyes.ClearanceAt(graph, Y);
+
+        // Centered stopping point inside the loop for a train of this length heading toward X (xFar) or Y.
+        public Location ParkSpot(Graph graph, bool xFar, float length)
+        {
+            float clearX = Wyes.ClearanceAt(graph, X);
+            float clearY = Wyes.ClearanceAt(graph, Y);
+            float spare = Mathf.Max(0f, TrackLength - clearX - clearY - length);
+            return xFar
+                ? Wyes.AlongFront(TrackSteps, clearX + spare * 0.5f)
+                : Wyes.AlongBack(TrackSteps, clearY + spare * 0.5f);
+        }
 
         // Halfway round, where the engine stops before going on out past the far switch.
         public Location AroundMiddle(Graph graph)
@@ -140,9 +152,10 @@ namespace Conductor
                 && !obs[obs.EndToLogical(Car.End.R)].IsCoupled;
             float obsLength = carryObs ? AutoEngineerPlanner.CalculateTotalLength(power.Concat(new[] { obs }).ToList()) : powerLength;
             float longest = Mathf.Max(powerLength, obsLength);
-            if (loop.AroundRoom < longest)
+            float aroundRoom = loop.AroundRoom(graph);
+            if (aroundRoom < longest)
             {
-                why = $"can't run around its train: the way around the passing siding holds {loop.AroundRoom:0} m and the engine needs {longest:0} m; running on as it is.";
+                why = $"can't run around its train: the way around the passing siding holds {aroundRoom:0} m and the engine needs {longest:0} m; running on as it is.";
                 return null;
             }
             if (needTurn && wye.TailRoom < longest)
@@ -173,7 +186,7 @@ namespace Conductor
             else
             {
                 steps.AddRange(Route(graph, loop, engineSide, f, wyeSide, wye, needTurn, powerLength, "the engine"));
-                Car newFront = coaches.Last();
+                Car newFront = engineSide == f ? coaches[0] : coaches.Last();
                 steps.Add(Couple(CouplerAt(graph, newFront, f), newFront, "Turning: coupling on the front"));
             }
             steps.Add("release" + Sep + "Turning: brakes off");
@@ -186,7 +199,7 @@ namespace Conductor
             why = null;
             float length = AutoEngineerPlanner.CalculateTotalLength(cars);
             Vector3 at = graph.GetPosition(loco.LocationF);
-            List<Loop> choices = LoopsNear(graph, at, LoopSearch).Where(l => l.Room >= length && l.AroundRoom >= powerLength).ToList();
+            List<Loop> choices = LoopsNear(graph, at, LoopSearch).Where(l => l.Room >= length && l.AroundRoom(graph) >= powerLength).ToList();
             if (choices.Count == 0)
             {
                 why = "is too long for the wye and there's no passing siding near enough to run around it; running on with the engine at the rear.";
@@ -194,10 +207,9 @@ namespace Conductor
             }
             // Nearest, and the siding rather than the main.
             Loop best = choices.OrderBy(l => Mathf.Round(Fuel.Flat(l.Center, at) / 100f)).ThenBy(l => l.Priority).First();
-            // Pull in to the clear point at the far switch, so the whole train is inside.
+            // Center the train inside the siding so both ends sit well clear of the switches.
             bool xFar = Fuel.Flat(best.X.Position, at) > Fuel.Flat(best.Y.Position, at);
-            Location stop = xFar ? Wyes.Along(graph, best.X, best.AtX, Wyes.Clearance + 2f)
-                                 : Wyes.Along(graph, best.Y, best.AtY, Wyes.Clearance + 2f);
+            Location stop = best.ParkSpot(graph, xFar, length);
             return new List<string> { Go(stop, "Turning: pulling into a siding to run around the train"), "replan" };
         }
 
@@ -332,7 +344,7 @@ namespace Conductor
                     if (segment != enter)
                     {
                         // Clear of the switch, or the engine can't get past the coaches.
-                        if (distance >= Wyes.Clearance - 2f)
+                        if (distance >= Wyes.ClearanceAt(graph, toward) - 3f)
                             found.Add(new Behind { Node = toward, Arrived = segment, Distance = distance, Walked = new HashSet<TrackSegment>(walked) });
                         next = enter;
                     }
@@ -464,16 +476,17 @@ namespace Conductor
                     // Each standing track once, whichever end it's found from.
                     if (seen.Contains(branch) || seen.Contains(run.Last))
                         continue;
-                    var track = Segments(graph, x, branch);
+                    var trackSteps = WalkSteps(graph, x, branch);
+                    var track = new HashSet<TrackSegment>(trackSteps.Select(s => s.segment));
                     Loop loop = Close(graph, x, branch, run.End, run.Last, track);
                     if (loop == null)
                         continue;
                     seen.Add(branch);
                     seen.Add(run.Last);
-                    loop.AtX = branch;
+                    loop.TrackSteps = trackSteps;
+                    loop.TrackLength = run.Length;
                     loop.Track = track;
-                    loop.AtY = run.Last;
-                    loop.Room = run.Length - 2f * Wyes.Clearance;
+                    loop.Room = run.Length - Wyes.ClearanceAt(graph, x) - Wyes.ClearanceAt(graph, run.End);
                     loop.Priority = branch.priority;
                     loops.Add(loop);
                 }
@@ -481,14 +494,16 @@ namespace Conductor
             return loops.OrderBy(l => Fuel.Flat(l.Center, at)).ToList();
         }
 
-        // The segments of a plain run of track from a switch to the next.
-        private static HashSet<TrackSegment> Segments(Graph graph, TrackNode from, TrackSegment first)
+        // The ordered segments of a plain run of track from a switch to the next.
+        private static List<(TrackNode from, TrackSegment segment)> WalkSteps(Graph graph, TrackNode from, TrackSegment first)
         {
-            var segments = new HashSet<TrackSegment>();
+            var steps = new List<(TrackNode, TrackSegment)>();
+            var seen = new HashSet<TrackSegment>();
             TrackNode at = from;
             TrackSegment segment = first;
-            for (int guard = 0; guard < 500 && segment != null && segments.Add(segment); guard++)
+            for (int guard = 0; guard < 500 && segment != null && seen.Add(segment); guard++)
             {
+                steps.Add((at, segment));
                 TrackNode next = segment.GetOtherNode(at);
                 IReadOnlyList<TrackSegment> connected = graph.SegmentsConnectedTo(next);
                 if (connected.Count != 2)
@@ -496,11 +511,13 @@ namespace Conductor
                 segment = connected[0] == segment ? connected[1] : connected[0];
                 at = next;
             }
-            return segments;
+            return steps;
         }
 
-        // Uncouples a car from its neighbor on the engine side (fromLoco) or the train side, and sets
-        // the handbrakes on the cars left standing. Returns the car it was cut from, or null.
+        // Uncouples a car from its neighbor on the engine side (fromLoco) or the train side, sets the
+        // handbrakes on the cars left standing, and releases handbrakes on any cars staying with the
+        // engine (e.g. an observation car being pulled away to turn). Returns the car it was cut from,
+        // or null.
         public static Car CutCar(BaseLocomotive loco, string carId, bool fromLoco)
         {
             List<Car> train = loco.EnumerateCoupled().ToList();
@@ -508,10 +525,24 @@ namespace Conductor
             if (car == null || !StateManager.IsHost)
                 return null;
             int i = train.IndexOf(car), l = train.IndexOf(loco);
-            // The neighbor toward the engine, or away from it.
-            int toward = l < i ? i - 1 : i + 1;
-            int away = l < i ? i + 1 : i - 1;
-            int n = fromLoco ? toward : away;
+            int n;
+            if (i == l)
+            {
+                int prev = i - 1, next = i + 1;
+                bool prevCoach = prev >= 0 && !IsPower(train[prev]);
+                bool nextCoach = next < train.Count && !IsPower(train[next]);
+                if (!fromLoco)
+                    n = nextCoach ? next : prevCoach ? prev : -1;
+                else
+                    n = next < train.Count && !nextCoach ? next : prev >= 0 && !prevCoach ? prev : -1;
+            }
+            else
+            {
+                // The neighbor toward the engine, or away from it.
+                int toward = l < i ? i - 1 : i + 1;
+                int away = l < i ? i + 1 : i - 1;
+                n = fromLoco ? toward : away;
+            }
             if (n < 0 || n >= train.Count)
                 return null;
             Car other = train[n];
@@ -525,8 +556,11 @@ namespace Conductor
             other.ApplyEndGearChange(otherEnd, Car.EndGearStateKey.IsAirConnected, false);
             int cut = Mathf.Max(i, n);
             List<Car> left = l < cut ? train.Skip(cut).ToList() : train.Take(cut).ToList();
+            List<Car> kept = l < cut ? train.Take(cut).ToList() : train.Skip(cut).ToList();
             foreach (Car c in left.Where(c => !IsPower(c)))
                 c.SetHandbrake(true);
+            foreach (Car c in kept.Where(c => !IsPower(c) && c.air != null && c.air.handbrakeApplied))
+                c.SetHandbrake(false);
             UpdateCars(loco);
             return other;
         }

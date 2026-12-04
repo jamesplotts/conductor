@@ -38,6 +38,12 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.8 (2026-12-03)
+- Fixed observation car run-arounds leaving the observation car's handbrake applied after coupling and cutting it off from the standing coaches (also fixed cutting off single-unit diesel/tank locomotives or tender-first power, and picking the right front coach when the engine is already on the departing end).
+- Improved switch clearance and siding centering for meets, overnight layovers, station sidings, and run-arounds: Conductor now uses each switch's actual fouling distance (at least 100 ft) and centers waiting or parked trains between both switches' clear points strictly along the chosen track.
+- Refined opposing-train meet arbitration so a Conductor train only yields tie-breaking to another Conductor train that is actively running to a station with Avoid Oncoming Trains enabled, and added switch clearance and stopping-spot details to meet log entries.
+- Added the Nexus Mods `url` field to `Info.json` for automatic update checking.
+
 ### 0.2.7 (2026-11-30)
 - Fixed clash with Waypoint Queue 2.2.2+ where Conductor's waypoints were intercepted or canceled before the train could move: Conductor now sends waypoints via `SetOrdersValue` directly, runs the Waypoint Queue guard before issuing the first waypoint on Start, matches all overloads of Waypoint Queue's order/cancel/controller methods across versions, bypasses Waypoint Queue's `AutoEngineerOrdersHelper` prefixes for conducted engines, and resets the guard cleanly on mod unload.
 

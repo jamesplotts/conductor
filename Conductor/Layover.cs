@@ -89,8 +89,7 @@ namespace Conductor
                 where = "in the siding near " + stop.DisplayName;
                 Vector3 from = graph.GetPosition(loco.LocationF);
                 bool xFar = Fuel.Flat(siding.X.Position, from) > Fuel.Flat(siding.Y.Position, from);
-                return xFar ? Wyes.Along(graph, siding.X, siding.AtX, Wyes.Clearance + 2f)
-                            : Wyes.Along(graph, siding.Y, siding.AtY, Wyes.Clearance + 2f);
+                return siding.ParkSpot(graph, xFar, length);
             }
             where = "at " + stop.DisplayName;
             return null;

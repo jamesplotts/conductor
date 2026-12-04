@@ -24,6 +24,8 @@ namespace Conductor
         public string Where;
         // Waiting on the siding (rather than the main).
         public bool OnSiding;
+        // Diagnostic note for the log: switches, clearances, siding length, and spot.
+        public string Detail;
     }
 
     // Meets: a Conductor train looks a few miles down its route for a train coming the other way and
@@ -74,7 +76,9 @@ namespace Conductor
                 seen.UnionWith(theirs);
                 // A Conductor train only goes in the siding when the other one isn't already.
                 var theirPlan = new Plan(other);
-                if (theirPlan.Running && theirPlan.Enabled && (theirPlan.Phase == Phase.Meeting || string.CompareOrdinal(loco.id, other.id) > 0))
+                if (theirPlan.Running && theirPlan.Enabled
+                    && (theirPlan.Phase == Phase.Meeting
+                        || (theirPlan.MeetTrains && theirPlan.Phase == Phase.ToStation && string.CompareOrdinal(loco.id, other.id) > 0)))
                     continue;
                 List<Leg> path = PathOf(other, theirs);
                 if (path == null || !Opposing(ours, path))
@@ -145,18 +149,23 @@ namespace Conductor
                     continue;
                 // Wait on whichever track they don't take.
                 bool waitOnOther = theyTakeOurs;
-                float room = (waitOnOther ? p.AroundLength : p.TrackLength) - 2f * Wyes.Clearance;
-                if (room < length)
+                float trackLen = waitOnOther ? p.AroundLength : p.TrackLength;
+                float clearX = Wyes.ClearanceAt(graph, p.X);
+                float clearY = Wyes.ClearanceAt(graph, p.Y);
+                float spare = trackLen - clearX - clearY - length;
+                if (spare < 0f)
                     continue;
-                Location spot = waitOnOther
-                    ? Wyes.Along(graph, p.Y, p.YOther, Wyes.Clearance + 2f)
-                    : Wyes.Along(graph, p.Y, p.YArrived, Wyes.Clearance + 2f);
+                // Center the train between both switches' clear points so neither end sits near a
+                // switch when the siding has room to spare, walking strictly along the chosen track.
+                float fromY = clearY + spare * 0.5f;
+                Location spot = Wyes.AlongBack(waitOnOther ? p.Around : p.TrackSteps, fromY);
                 // In time: this train in and stopped before they reach the siding.
                 float theirsAt = p.Track.Concat(p.Around.Select(a => a.segment)).Where(theirSegments.ContainsKey).Select(s => theirSegments[s]).DefaultIfEmpty(0f).Min();
                 bool inTime = p.YAt / ourSpeed + Margin < theirsAt / theirSpeed;
                 var siding = new HashSet<TrackSegment>(p.Track);
                 siding.UnionWith(p.Around.Select(a => a.segment));
-                options.Add((new Meet { Other = other, Spot = spot, Siding = siding, Where = Near((p.X.Position + p.Y.Position) / 2f), OnSiding = waitOnOther }, p.YAt, inTime));
+                string detail = $"switches {p.X.id} (clear {clearX:0} m) to {p.Y.id} (clear {clearY:0} m), track {trackLen:0} m, train {length:0} m, stop {fromY:0} m from {p.Y.id} at {Graph.LocationToString(spot)}";
+                options.Add((new Meet { Other = other, Spot = spot, Siding = siding, Where = Near((p.X.Position + p.Y.Position) / 2f), OnSiding = waitOnOther, Detail = detail }, p.YAt, inTime));
             }
             if (options.Count == 0)
             {
@@ -173,8 +182,8 @@ namespace Conductor
         private sealed class Passing
         {
             public TrackNode X, Y;
-            public TrackSegment YArrived, YOther;
             public List<TrackSegment> Track;
+            public List<(TrackNode from, TrackSegment segment)> TrackSteps;
             public float TrackLength;
             public List<(TrackNode from, TrackSegment segment)> Around;
             public float AroundLength;
@@ -194,24 +203,33 @@ namespace Conductor
                 if (xOther == null)
                     continue;
                 var track = new List<TrackSegment>();
+                var trackSteps = new List<(TrackNode from, TrackSegment segment)>();
+                TrackNode cur = x;
                 float trackLength = 0f;
                 for (int j = i + 1; j < route.Count && trackLength < 2500f; j++)
                 {
-                    track.Add(route[j].Segment);
-                    trackLength += route[j].Segment.GetLength();
+                    TrackSegment seg = route[j].Segment;
+                    if (seg.a != cur && seg.b != cur)
+                        break;
+                    track.Add(seg);
+                    trackSteps.Add((cur, seg));
+                    cur = seg.GetOtherNode(cur);
+                    trackLength += seg.GetLength();
                     TrackNode y = route[j].Exit;
-                    if (y == null || j + 1 >= route.Count || !graph.IsSwitch(y) || !graph.DecodeSwitchAt(y, out TrackSegment yEnter, out TrackSegment ya, out TrackSegment yb))
+                    if (y == null || y != cur || j + 1 >= route.Count || !graph.IsSwitch(y) || !graph.DecodeSwitchAt(y, out TrackSegment yEnter, out TrackSegment ya, out TrackSegment yb))
                         continue;
-                    if (route[j + 1].Segment != yEnter || (route[j].Segment != ya && route[j].Segment != yb))
+                    if (route[j + 1].Segment != yEnter || (seg != ya && seg != yb))
                         continue;
-                    TrackSegment yOther = route[j].Segment == ya ? yb : ya;
+                    TrackSegment yOther = seg == ya ? yb : ya;
                     var around = Turns.WayRound(graph, x, xOther, y, yOther, new HashSet<TrackSegment>(track), out float aroundLength);
                     if (around == null || aroundLength > trackLength * 2f + 300f)
                         continue;
                     yield return new Passing
                     {
-                        X = x, Y = y, YArrived = route[j].Segment, YOther = yOther,
-                        Track = new List<TrackSegment>(track), TrackLength = trackLength,
+                        X = x, Y = y,
+                        Track = new List<TrackSegment>(track),
+                        TrackSteps = new List<(TrackNode from, TrackSegment segment)>(trackSteps),
+                        TrackLength = trackLength,
                         Around = around, AroundLength = aroundLength,
                         YAt = route[j + 1].At,
                     };

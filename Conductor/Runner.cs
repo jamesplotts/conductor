@@ -1232,6 +1232,8 @@ namespace Conductor
                     ae.ClearWaypoint();
                 plan.Status = $"Holding at {meet.Where} to meet {other.DisplayName}";
             }
+            if (!string.IsNullOrEmpty(meet.Detail))
+                Journal.Info($"Conductor: {loco.DisplayName} meeting {other.DisplayName} at {meet.Where} ({(meet.OnSiding ? "siding" : "main")}): {meet.Detail}.");
             Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} will meet {Hyperlink.To(other)} at {meet.Where}, on the {(meet.OnSiding ? "siding" : "main")}.");
             return true;
         }
