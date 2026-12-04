@@ -221,6 +221,37 @@ namespace Conductor
             }
             if (route.Count < 2)
                 return;
+
+            // Per-station platform track choice for stations with more than one platform track.
+            var multiTrack = route.Select(s => (station: s, tracks: Platforms.DescribeTracks(s.Stop)))
+                .Where(x => x.tracks.Count >= 2).ToList();
+            if (multiTrack.Count > 0)
+            {
+                section.AddLabel("<size=85%><b>Station Track</b>: pick a specific platform track for stations with more than one, or leave on Auto to follow Use Station Sidings.</size>");
+                Dictionary<string, string> tracksPicked = plan.StationTracks;
+                foreach (var entry in multiTrack)
+                {
+                    Station s = entry.station;
+                    var options = new List<(string id, string label)> { ("", "Auto") };
+                    options.AddRange(entry.tracks);
+                    string cur = tracksPicked.TryGetValue(s.Id, out string saved) ? saved : "";
+                    int selected = options.FindIndex(o => o.id == cur);
+                    if (selected < 0)
+                        selected = 0;
+                    section.AddField("    " + s.Name, section.AddDropdownIntPicker(
+                        Enumerable.Range(0, options.Count).ToList(), selected, idx => options[idx].label, canWrite, idx =>
+                        {
+                            var p = new Plan(loco);
+                            Dictionary<string, string> t = p.StationTracks;
+                            if (idx <= 0)
+                                t.Remove(s.Id);
+                            else
+                                t[s.Id] = options[idx].id;
+                            p.StationTracks = t;
+                        }));
+                }
+            }
+
             section.AddLabel("<size=85%><b>Wait to Fill Up</b>: at these stations the train doesn't leave until the coaches are this full, or until it has waited as long as Wait No Longer Than.</size>");
             Dictionary<string, int> holds = plan.HoldPercent;
             foreach (Station station in route)
@@ -306,10 +337,41 @@ namespace Conductor
             }, canWrite);
             if (plan.AnyFuelStop)
             {
-                List<CarLoadTargetLoader> open = Fuel.Open(carried);
-                section.AddLabel(open.Count == 0
-                    ? "<size=85%>No fuel stops for this engine are open yet.</size>"
-                    : "<size=85%>After a station, if it's below the refuel level, the train pulls up at the nearest open fuel stop, fills, and carries on. New ones are used as their areas open.</size>");
+                List<CarLoadTargetLoader> open = Fuel.Open(carried)
+                    .OrderBy(l => Fuel.PlaceName(l))
+                    .ThenBy(l => Fuel.Describe(l.load.id))
+                    .ThenBy(l => l.keyValueObject.RegisteredId)
+                    .ToList();
+                if (open.Count == 0)
+                {
+                    section.AddLabel("<size=85%>No fuel stops for this engine are open yet.</size>");
+                    return;
+                }
+                section.AddLabel("<size=85%>After a station, if it's below the refuel level, the train pulls up at the nearest ticked fuel stop, fills, and carries on. Untick any stop you want this engine to skip (such as freight-only branches). New stops are ticked as their areas open.</size>");
+                var counts = new Dictionary<string, int>();
+                var seen = new Dictionary<string, int>();
+                foreach (CarLoadTargetLoader l in open)
+                {
+                    string baseLabel = $"{Fuel.Describe(l.load.id)} at {Fuel.PlaceName(l)}";
+                    counts[baseLabel] = counts.TryGetValue(baseLabel, out int c) ? c + 1 : 1;
+                }
+                foreach (CarLoadTargetLoader loader in open)
+                {
+                    string id = loader.keyValueObject.RegisteredId;
+                    string baseLabel = $"{Fuel.Describe(loader.load.id)} at {Fuel.PlaceName(loader)}";
+                    seen[baseLabel] = seen.TryGetValue(baseLabel, out int n) ? n + 1 : 1;
+                    string label = counts[baseLabel] > 1 ? $"{baseLabel} #{seen[baseLabel]}" : baseLabel;
+                    section.AddFieldToggle("    " + label, () => !new Plan(loco).BannedFuelStops.Contains(id), on =>
+                    {
+                        var p = new Plan(loco);
+                        HashSet<string> banned = p.BannedFuelStops;
+                        if (on)
+                            banned.Remove(id);
+                        else
+                            banned.Add(id);
+                        p.BannedFuelStops = banned;
+                    }, canWrite);
+                }
                 return;
             }
             List<FuelStop> stops = plan.FuelStops.Where(f => carried.Contains(f.LoadId)).ToList();
@@ -409,16 +471,8 @@ namespace Conductor
             });
         }
 
-        // The station nearest a fuel stop, to name it by.
-        private static string Near(CarLoadTargetLoader loader)
-        {
-            Vector3 at = Fuel.Point(loader);
-            PassengerStop nearest = PassengerStop.FindAll()
-                .Where(s => s.TrackSpans.Any(t => t != null))
-                .OrderBy(s => Fuel.Flat(s.TrackSpans.First(t => t != null).GetCenterPoint(), at))
-                .FirstOrDefault();
-            return nearest != null ? nearest.DisplayName : "an unnamed spot";
-        }
+        // The industry or area a fuel stop sits in, to name it by.
+        private static string Near(CarLoadTargetLoader loader) => Fuel.PlaceName(loader);
 
         private static string Status(BaseLocomotive loco)
         {

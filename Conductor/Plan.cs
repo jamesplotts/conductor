@@ -64,6 +64,12 @@ namespace Conductor
 
         // Use any open fuel stop on the railroad, rather than only the ones on the list.
         public bool AnyFuelStop { get => _p["anyFuel"].BoolValueOrDefault(true); set => _p["anyFuel"] = Value.Bool(value); }
+        // Fuel stops this engine should skip when Use Any Open Stop is on (by loader RegisteredId).
+        public HashSet<string> BannedFuelStops
+        {
+            get => new HashSet<string>(Split(_p["bannedFuel"].StringValue, ';'));
+            set => _p["bannedFuel"] = Value.String(string.Join(";", value ?? new HashSet<string>()));
+        }
 
         // At a station with a siding beside the main line, stop on the siding.
         public bool PreferSidings { get => _p["sidings"].BoolValueOrDefault(true); set => _p["sidings"] = Value.Bool(value); }
@@ -117,6 +123,21 @@ namespace Conductor
         public int HoldFor(string stationId) => HoldPercent.TryGetValue(stationId ?? "", out int pct) ? pct : 0;
         // Waiting to fill up gives up after this long, in game minutes.
         public int HoldMaxMinutes { get => _p["holdMax"].IntValueOrDefault(60); set => _p["holdMax"] = Value.Int(value); }
+
+        // Per station: chosen TrackSpan id (empty/missing = Auto, follows Use Station Sidings).
+        public Dictionary<string, string> StationTracks
+        {
+            get
+            {
+                var d = new Dictionary<string, string>();
+                foreach (string[] kv in Split(_p["tracks"].StringValue, ',').Select(e => e.Split(':')))
+                    if (kv.Length == 2 && kv[0].Length > 0 && kv[1].Length > 0)
+                        d[kv[0]] = kv[1];
+                return d;
+            }
+            set => _p["tracks"] = Value.String(string.Join(",", (value ?? new Dictionary<string, string>()).Where(kv => !string.IsNullOrEmpty(kv.Key) && !string.IsNullOrEmpty(kv.Value)).Select(kv => kv.Key + ":" + kv.Value)));
+        }
+        public string TrackFor(string stationId) => StationTracks.TryGetValue(stationId ?? "", out string id) ? id : "";
 
         // Which way a run started partway along the line goes first: +1 down the list of stations,
         // -1 up it, 0 the way the train is moving or the engine faces.

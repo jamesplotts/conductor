@@ -1432,7 +1432,9 @@ namespace Conductor
             Vector3 at = Graph.Shared.GetPosition(loco.LocationF);
             CarLoadTargetLoader best = null;
             float bestDistance = float.MaxValue;
-            List<CarLoadTargetLoader> candidates = plan.AnyFuelStop ? Fuel.Open(carried)
+            HashSet<string> banned = plan.BannedFuelStops;
+            List<CarLoadTargetLoader> candidates = plan.AnyFuelStop
+                ? Fuel.Open(carried).Where(l => !banned.Contains(l.keyValueObject.RegisteredId)).ToList()
                 : plan.FuelStops.Where(f => carried.Contains(f.LoadId)).Select(f => Fuel.Find(f.LoaderId)).Where(l => l != null).ToList();
             foreach (CarLoadTargetLoader loader in candidates)
             {
@@ -1723,8 +1725,11 @@ namespace Conductor
         // Where to stop at a station: near the far end of its longest platform track, so the
         // whole train pulls in along it.
         // Where to stop at a station: see Platforms.
-        public static Location? Platform(PassengerStop stop, BaseLocomotive loco) =>
-            Platforms.StopAt(stop, loco, new Plan(loco).PreferSidings);
+        public static Location? Platform(PassengerStop stop, BaseLocomotive loco)
+        {
+            var plan = new Plan(loco);
+            return Platforms.StopAt(stop, loco, plan.PreferSidings, plan.TrackFor(stop.identifier));
+        }
 
         private static Vector3 Center(PassengerStop stop)
         {

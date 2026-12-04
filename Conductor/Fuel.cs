@@ -115,6 +115,29 @@ namespace Conductor
             return Graph.Shared.TryGetLocationFromWorldPoint(loader.transform.position, 10f, out _);
         }
 
+        // The industry or map area a fuel stop belongs to, falling back to the nearest passenger stop.
+        public static string PlaceName(CarLoadTargetLoader loader)
+        {
+            if (loader == null)
+                return "an unnamed spot";
+            string industryId = SourceIndustryId?.GetValue(loader) as string;
+            Industry industry = string.IsNullOrEmpty(industryId) ? null : OpsController.Shared?.IndustryForId(industryId);
+            if (industry != null && !string.IsNullOrEmpty(industry.DisplayName))
+                return industry.DisplayName;
+            Vector3 at = Point(loader);
+            if (OpsController.Shared != null && OpsController.Shared.Areas != null)
+            {
+                Area area = OpsController.Shared.Areas
+                    .Where(a => a != null && !string.IsNullOrEmpty(a.name))
+                    .OrderBy(a => Flat(a.Position, at))
+                    .FirstOrDefault();
+                if (area != null)
+                    return area.name;
+            }
+            PassengerStop near = Wyes.NearestStop(at);
+            return near != null ? near.DisplayName : "an unnamed spot";
+        }
+
         // What this engine burns and drinks.
         public static List<string> LoadsFor(BaseLocomotive loco)
         {

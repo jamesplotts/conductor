@@ -39,7 +39,7 @@ namespace Conductor
             _agentsAt = -999f;
         }
 
-        public static Location? StopAt(PassengerStop stop, BaseLocomotive loco, bool preferSiding)
+        public static Location? StopAt(PassengerStop stop, BaseLocomotive loco, bool preferSiding, string chosenSpanId = null)
         {
             LastWasSiding = false;
             LastWhy = "";
@@ -49,9 +49,34 @@ namespace Conductor
             Graph graph = Graph.Shared;
             List<Car> train = loco.EnumerateCoupled().ToList();
             float length = AutoEngineerPlanner.CalculateTotalLength(train);
+            List<TrackSpan> ordered = spans.Count == 1 ? spans : OrderMainFirst(graph, stop, spans);
+            var scores = spans.ToDictionary(s => s, s => TrackScore(graph, s));
+
+            if (!string.IsNullOrEmpty(chosenSpanId))
+            {
+                TrackSpan picked = spans.FirstOrDefault(s => s.id == chosenSpanId);
+                if (picked != null)
+                {
+                    bool isSiding = picked != ordered[0] && scores[picked] >= scores[ordered[0]];
+                    LastWhy = $"{spans.Count} platform track(s); picked {picked.id} ({P(graph, picked.lower.Value)} to {P(graph, picked.upper.Value)}, {picked.Length:0} m); "
+                        + $"train {length:0} m, ends {P(graph, train[0].LocationFor(Car.LogicalEnd.A))} and {P(graph, train[train.Count - 1].LocationFor(Car.LogicalEnd.B))}; ";
+                    SidingInfo siding = Siding(graph, picked);
+                    if (siding != null && siding.Room >= length)
+                    {
+                        Location? spot = InSiding(graph, stop, picked, siding, loco, train, length);
+                        if (spot.HasValue)
+                        {
+                            LastWasSiding = isSiding;
+                            return spot;
+                        }
+                    }
+                    LastWasSiding = isSiding;
+                    return StopOnSpan(graph, stop, picked, loco, train, length);
+                }
+            }
+
             if (preferSiding && spans.Count > 1)
             {
-                var scores = spans.ToDictionary(s => s, s => TrackScore(graph, s));
                 var sidings = spans.Select(s => (span: s, siding: Siding(graph, s)))
                     .Where(x => x.siding != null && x.siding.Room >= length)
                     .OrderByDescending(x => x.siding.Score).ThenByDescending(x => x.span.Length).ToList();
@@ -68,13 +93,50 @@ namespace Conductor
                     }
                 }
             }
-            // Otherwise the main line: of the platform tracks, the least siding-like (works for both
-            // through tracks and dead-end terminus tracks), the longest of those.
-            TrackSpan chosen = spans.Count == 1 ? spans[0]
-                : spans.OrderBy(s => TrackScore(graph, s)).ThenByDescending(s => s.Length).First();
+            // Otherwise the main line: of the platform tracks, the least siding-like (ignoring spur
+            // switches branching off it), highest speed limit, nearest the depot building, then longest.
+            TrackSpan chosen = ordered[0];
             LastWhy = $"{spans.Count} platform track(s); using {P(graph, chosen.lower.Value)} to {P(graph, chosen.upper.Value)}, {chosen.Length:0} m; "
                 + $"train {length:0} m, ends {P(graph, train[0].LocationFor(Car.LogicalEnd.A))} and {P(graph, train[train.Count - 1].LocationFor(Car.LogicalEnd.B))}; ";
             return StopOnSpan(graph, stop, chosen, loco, train, length);
+        }
+
+        // Choices for a station with more than one platform track, ordered main-first.
+        public static List<(string id, string label)> DescribeTracks(PassengerStop stop)
+        {
+            var result = new List<(string, string)>();
+            if (stop == null)
+                return result;
+            Graph graph = Graph.Shared;
+            if (graph == null)
+                return result;
+            List<TrackSpan> spans = stop.TrackSpans.Where(s => s != null && s.lower.HasValue && s.upper.HasValue).ToList();
+            if (spans.Count < 2)
+                return result;
+            List<TrackSpan> ordered = OrderMainFirst(graph, stop, spans);
+            Vector3? building = BuildingPoint(stop);
+            float[] dists = ordered.Select(s => DepotDistance(s, building)).ToArray();
+            bool distinctDist = building.HasValue && dists.Max() - dists.Min() > 1.5f;
+            int nearestIdx = 0, farthestIdx = 0;
+            for (int i = 1; i < dists.Length; i++)
+            {
+                if (dists[i] < dists[nearestIdx]) nearestIdx = i;
+                if (dists[i] > dists[farthestIdx]) farthestIdx = i;
+            }
+            int mainScore = TrackScore(graph, ordered[0]);
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                TrackSpan s = ordered[i];
+                string kind = i == 0 ? "Main" : (TrackScore(graph, s) > mainScore ? "Siding" : $"Track {i + 1}");
+                string where = "";
+                if (distinctDist)
+                    where = i == nearestIdx ? "by depot, " : (i == farthestIdx ? "away from depot, " : $"{dists[i]:0} m from depot, ");
+                string label = ordered.Count == 2
+                    ? $"{kind} ({where}{s.Length:0} m)"
+                    : $"Track {i + 1} — {kind} ({where}{s.Length:0} m)";
+                result.Add((s.id, label));
+            }
+            return result;
         }
 
         // Near the far end of a track span (e.g. an overnight repair track), seen along the track from
@@ -811,27 +873,97 @@ namespace Conductor
             return agent != null ? WorldTransformer.WorldToGame(agent.transform.position) : (Vector3?)null;
         }
 
+        private static float SpanSpeed(TrackSpan span)
+        {
+            var segs = span.GetSegments().Where(s => s != null).ToList();
+            return segs.Count > 0 ? segs.Max(s => s.EffectiveSpeedLimitMph) : 0f;
+        }
+
+        private static Vector3? BuildingPoint(PassengerStop stop)
+        {
+            Vector3? depot = Depot(stop);
+            if (depot.HasValue)
+                return depot;
+            return stop.Industry != null ? stop.Position : (Vector3?)null;
+        }
+
+        private static float DepotDistance(TrackSpan span, Vector3? building) =>
+            building.HasValue ? Fuel.Flat(span.GetCenterPoint(), building.Value) : 0f;
+
+        private static List<TrackSpan> OrderMainFirst(Graph graph, PassengerStop stop, List<TrackSpan> spans)
+        {
+            Vector3? building = BuildingPoint(stop);
+            return spans
+                .OrderBy(s => TrackScore(graph, s))
+                .ThenByDescending(s => SpanSpeed(s))
+                .ThenBy(s => DepotDistance(s, building))
+                .ThenByDescending(s => s.Length)
+                .ToList();
+        }
+
+        // Walks from a segment through plain joints and facing switches (taking the main/priority way
+        // so spur switches branching off a siding don't mask its real turnout), stopping at the first
+        // trailing switch (where this track converges into another) or a dead end.
+        private static (TrackNode end, TrackSegment arrived, bool deadEnd) WalkToTrailingSwitch(Graph graph, TrackNode from, TrackSegment first)
+        {
+            var visited = new HashSet<TrackSegment> { first };
+            TrackNode at = from;
+            TrackSegment seg = first;
+            float dist = 0f;
+            for (int guard = 0; guard < 150 && seg != null && dist < 1500f; guard++)
+            {
+                TrackNode next = seg.GetOtherNode(at);
+                dist += seg.GetLength();
+                IReadOnlyList<TrackSegment> connected = graph.SegmentsConnectedTo(next);
+                if (connected == null || connected.Count <= 1 || graph.NodeIsDeadEnd(next, out _))
+                    return (next, seg, true);
+                if (graph.IsSwitch(next) && graph.DecodeSwitchAt(next, out TrackSegment enter, out _, out _))
+                {
+                    if (seg != enter)
+                        return (next, seg, false);
+                    TrackSegment onward = OpenOnwardFromPoints(graph, next, enter);
+                    if (onward == null || !visited.Add(onward))
+                        return (next, seg, false);
+                    seg = onward;
+                    at = next;
+                }
+                else if (connected.Count == 2)
+                {
+                    TrackSegment onward = connected[0] == seg ? connected[1] : connected[0];
+                    if (onward == null || !visited.Add(onward))
+                        return (next, seg, false);
+                    seg = onward;
+                    at = next;
+                }
+                else
+                {
+                    return (next, seg, false);
+                }
+            }
+            return (null, seg, false);
+        }
+
         // How siding-like any platform track is (lower = more main-line-like). Works for both
-        // through tracks and dead-end terminus tracks.
+        // through tracks and dead-end terminus tracks, and ignores spur switches branching off the track.
         private static int TrackScore(Graph graph, TrackSpan span)
         {
-            TrackSegment segment = span.GetSegments().FirstOrDefault();
-            if (segment == null)
+            List<TrackSegment> segs = span.GetSegments().Where(s => s != null).ToList();
+            if (segs.Count == 0)
                 return 0;
-            Wyes.Run towardA = Wyes.Walk(graph, segment.b, segment);
-            Wyes.Run towardB = Wyes.Walk(graph, segment.a, segment);
+            TrackSegment first = segs[0];
+            int priority = segs.Max(s => s.priority);
             int diverging = 0;
-            foreach (Wyes.Run run in new[] { towardA, towardB })
+            foreach (var run in new[] { WalkToTrailingSwitch(graph, first.b, first), WalkToTrailingSwitch(graph, first.a, first) })
             {
-                if (run.DeadEnd || run.End == null || !graph.IsSwitch(run.End))
+                if (run.deadEnd || run.end == null || !graph.IsSwitch(run.end))
                     continue;
-                if (!graph.DecodeSwitchAt(run.End, out TrackSegment enter, out _, out _) || run.Last == enter)
+                if (!graph.DecodeSwitchAt(run.end, out TrackSegment enter, out _, out _) || run.arrived == enter)
                     continue;
-                graph.SegmentsReachableFrom(enter, enter.EndForNode(run.End), out _, out TrackSegment reversed);
-                if (run.Last == reversed)
+                graph.SegmentsReachableFrom(enter, enter.EndForNode(run.end), out _, out TrackSegment reversed);
+                if (run.arrived == reversed)
                     diverging++;
             }
-            return diverging * 2 - segment.priority;
+            return diverging * 4 - priority * 2;
         }
 
         // A platform track between two switches.
@@ -853,14 +985,10 @@ namespace Conductor
             Wyes.Run towardB = Wyes.Walk(graph, segment.a, segment);
             if (towardA.DeadEnd || towardB.DeadEnd || towardA.End == null || towardB.End == null || towardA.End == towardB.End)
                 return null;
-            int diverging = 0;
             foreach (Wyes.Run run in new[] { towardA, towardB })
             {
                 if (!graph.IsSwitch(run.End) || !graph.DecodeSwitchAt(run.End, out TrackSegment enter, out _, out _) || run.Last == enter)
                     return null;
-                graph.SegmentsReachableFrom(enter, enter.EndForNode(run.End), out _, out TrackSegment reversed);
-                if (run.Last == reversed)
-                    diverging++;
             }
             return new SidingInfo
             {
@@ -868,7 +996,7 @@ namespace Conductor
                 EndB = towardB.End,
                 Room = towardA.Length + towardB.Length - segment.GetLength()
                     - Wyes.ClearanceAt(graph, towardA.End) - Wyes.ClearanceAt(graph, towardB.End),
-                Score = diverging * 2 - segment.priority,
+                Score = TrackScore(graph, span),
             };
         }
 
