@@ -125,17 +125,26 @@ namespace Conductor
         public int HoldMaxMinutes { get => _p["holdMax"].IntValueOrDefault(60); set => _p["holdMax"] = Value.Int(value); }
 
         // Per station: chosen TrackSpan id (empty/missing = Auto, follows Use Station Sidings).
+        // Uses '=' between station id and span id because Railroader's TrackSpan.id contains ':'
+        // (e.g. "station:alarkajct.alarkajct-1"). Also reads legacy "stationId:spanId" entries.
         public Dictionary<string, string> StationTracks
         {
             get
             {
                 var d = new Dictionary<string, string>();
-                foreach (string[] kv in Split(_p["tracks"].StringValue, ',').Select(e => e.Split(':')))
-                    if (kv.Length == 2 && kv[0].Length > 0 && kv[1].Length > 0)
-                        d[kv[0]] = kv[1];
+                foreach (string e in Split(_p["tracks"].StringValue, ','))
+                {
+                    int sep = e.IndexOf('=');
+                    if (sep < 0)
+                        sep = e.IndexOf(':');
+                    if (sep > 0 && sep + 1 < e.Length)
+                        d[e.Substring(0, sep)] = e.Substring(sep + 1);
+                }
                 return d;
             }
-            set => _p["tracks"] = Value.String(string.Join(",", (value ?? new Dictionary<string, string>()).Where(kv => !string.IsNullOrEmpty(kv.Key) && !string.IsNullOrEmpty(kv.Value)).Select(kv => kv.Key + ":" + kv.Value)));
+            set => _p["tracks"] = Value.String(string.Join(",", (value ?? new Dictionary<string, string>())
+                .Where(kv => !string.IsNullOrEmpty(kv.Key) && !string.IsNullOrEmpty(kv.Value))
+                .Select(kv => kv.Key + "=" + kv.Value)));
         }
         public string TrackFor(string stationId) => StationTracks.TryGetValue(stationId ?? "", out string id) ? id : "";
 

@@ -39,7 +39,7 @@ namespace Conductor
             _agentsAt = -999f;
         }
 
-        public static Location? StopAt(PassengerStop stop, BaseLocomotive loco, bool preferSiding, string chosenSpanId = null)
+        public static Location? StopAt(PassengerStop stop, BaseLocomotive loco, bool preferSiding, string chosenSpanId = null, PassengerStop nextStop = null)
         {
             LastWasSiding = false;
             LastWhy = "";
@@ -60,14 +60,17 @@ namespace Conductor
                     bool isSiding = picked != ordered[0] && scores[picked] >= scores[ordered[0]];
                     LastWhy = $"{spans.Count} platform track(s); picked {picked.id} ({P(graph, picked.lower.Value)} to {P(graph, picked.upper.Value)}, {picked.Length:0} m); "
                         + $"train {length:0} m, ends {P(graph, train[0].LocationFor(Car.LogicalEnd.A))} and {P(graph, train[train.Count - 1].LocationFor(Car.LogicalEnd.B))}; ";
-                    SidingInfo siding = Siding(graph, picked);
-                    if (siding != null && siding.Room >= length)
+                    if (isSiding)
                     {
-                        Location? spot = InSiding(graph, stop, picked, siding, loco, train, length);
-                        if (spot.HasValue)
+                        SidingInfo siding = Siding(graph, picked);
+                        if (siding != null && siding.Room >= length)
                         {
-                            LastWasSiding = isSiding;
-                            return spot;
+                            Location? spot = InSiding(graph, stop, picked, siding, loco, train, length);
+                            if (spot.HasValue)
+                            {
+                                LastWasSiding = true;
+                                return spot;
+                            }
                         }
                     }
                     LastWasSiding = isSiding;
@@ -75,15 +78,45 @@ namespace Conductor
                 }
             }
 
-            if (preferSiding && spans.Count > 1)
+            // At junction stations (such as Alarka Junction) where different platform tracks lead to
+            // different lines, keep only the tracks that allow a direct non-reversing through-route
+            // from the train onward to the next stop.
+            List<TrackSpan> candidates = spans;
+            if (spans.Count > 1)
             {
-                var sidings = spans.Select(s => (span: s, siding: Siding(graph, s)))
+                var trainSegs = new HashSet<TrackSegment>();
+                foreach (Car c in train)
+                {
+                    if (c.LocationF.segment != null) trainSegs.Add(c.LocationF.segment);
+                    if (c.LocationR.segment != null) trainSegs.Add(c.LocationR.segment);
+                }
+                var nextSegs = new HashSet<TrackSegment>();
+                if (nextStop != null && nextStop.identifier != stop.identifier)
+                {
+                    foreach (TrackSpan ns in nextStop.TrackSpans.Where(s => s != null))
+                    {
+                        foreach (TrackSegment seg in ns.GetSegments().Where(seg => seg != null))
+                            nextSegs.Add(seg);
+                    }
+                }
+                var through = spans.ToDictionary(s => s, s => ThroughScore(graph, s, trainSegs, nextSegs));
+                int bestThrough = through.Values.Max();
+                if (bestThrough > 0 && through.Values.Any(v => v < bestThrough))
+                {
+                    candidates = spans.Where(s => through[s] == bestThrough).ToList();
+                    ordered = ordered.Where(s => through[s] == bestThrough).ToList();
+                }
+            }
+
+            if (preferSiding && candidates.Count > 1)
+            {
+                var sidings = candidates.Select(s => (span: s, siding: Siding(graph, s)))
                     .Where(x => x.siding != null && x.siding.Room >= length)
                     .OrderByDescending(x => x.siding.Score).ThenByDescending(x => x.span.Length).ToList();
-                // Only when another platform track is more main-line-like, so there's a main to keep clear.
+                // Only when another candidate platform track is more main-line-like, so there's a main to keep clear.
                 foreach (var candidate in sidings)
                 {
-                    if (!spans.Any(s => s != candidate.span && scores[s] < candidate.siding.Score))
+                    if (!candidates.Any(s => s != candidate.span && scores[s] < candidate.siding.Score))
                         continue;
                     Location? spot = InSiding(graph, stop, candidate.span, candidate.siding, loco, train, length);
                     if (spot.HasValue)
@@ -93,8 +126,8 @@ namespace Conductor
                     }
                 }
             }
-            // Otherwise the main line: of the platform tracks, the least siding-like (ignoring spur
-            // switches branching off it), highest speed limit, nearest the depot building, then longest.
+            // Otherwise the main line: of the candidate platform tracks, the least siding-like (ignoring
+            // spur switches branching off it), highest speed limit, nearest the depot building, then longest.
             TrackSpan chosen = ordered[0];
             LastWhy = $"{spans.Count} platform track(s); using {P(graph, chosen.lower.Value)} to {P(graph, chosen.upper.Value)}, {chosen.Length:0} m; "
                 + $"train {length:0} m, ends {P(graph, train[0].LocationFor(Car.LogicalEnd.A))} and {P(graph, train[train.Count - 1].LocationFor(Car.LogicalEnd.B))}; ";
@@ -871,6 +904,75 @@ namespace Conductor
                 Agents.TryGetValue(stop.identifier, out agent);
             }
             return agent != null ? WorldTransformer.WorldToGame(agent.transform.position) : (Vector3?)null;
+        }
+
+        // Scores how well a platform span forms a non-reversing through-route from the train onward
+        // to the next station: 2 = enters forward from train AND exits forward to nextStop, 1 = one
+        // side only, 0 = neither. Distinguishes branch vs main platforms at junction stations.
+        private static int ThroughScore(Graph graph, TrackSpan span, HashSet<TrackSegment> trainSegs, HashSet<TrackSegment> nextSegs)
+        {
+            SpanChain chain = SpanChain.Build(graph, span);
+            if (chain == null)
+                return 0;
+            bool onChain = chain.Segments.Any(trainSegs.Contains);
+            bool enterFromStart = onChain || CanWalkForward(graph, chain.First.Segment, chain.First.Enter, trainSegs);
+            bool exitFromEnd = nextSegs.Count > 0 && CanWalkForward(graph, chain.Last.Segment, chain.Last.Exit, nextSegs);
+            int forward = (enterFromStart ? 1 : 0) + (exitFromEnd ? 1 : 0);
+
+            bool enterFromEnd = onChain || CanWalkForward(graph, chain.Last.Segment, chain.Last.Exit, trainSegs);
+            bool exitFromStart = nextSegs.Count > 0 && CanWalkForward(graph, chain.First.Segment, chain.First.Enter, nextSegs);
+            int reverse = (enterFromEnd ? 1 : 0) + (exitFromStart ? 1 : 0);
+            return Mathf.Max(forward, reverse);
+        }
+
+        // Whether any segment in `targets` is reachable by walking strictly forward (no reversals at
+        // switches) starting from `startSeg` leaving via `exitNode`.
+        private static bool CanWalkForward(Graph graph, TrackSegment startSeg, TrackNode exitNode, HashSet<TrackSegment> targets)
+        {
+            if (startSeg == null || exitNode == null || targets.Count == 0)
+                return false;
+            if (targets.Contains(startSeg))
+                return true;
+            var visited = new HashSet<(TrackSegment, TrackNode)> { (startSeg, exitNode) };
+            var queue = new Queue<(TrackSegment seg, TrackNode exit, int hops)>();
+            queue.Enqueue((startSeg, exitNode, 0));
+            while (queue.Count > 0)
+            {
+                var (seg, exit, hops) = queue.Dequeue();
+                if (hops >= 600)
+                    continue;
+                IReadOnlyList<TrackSegment> connected = graph.SegmentsConnectedTo(exit);
+                if (connected == null || connected.Count <= 1)
+                    continue;
+                TrackSegment next1 = null, next2 = null;
+                if (graph.IsSwitch(exit) && graph.DecodeSwitchAt(exit, out TrackSegment enter, out TrackSegment a, out TrackSegment b))
+                {
+                    if (seg == enter)
+                    {
+                        next1 = a;
+                        next2 = b;
+                    }
+                    else
+                    {
+                        next1 = enter;
+                    }
+                }
+                else if (connected.Count == 2)
+                {
+                    next1 = connected[0] == seg ? connected[1] : connected[0];
+                }
+                foreach (TrackSegment next in new[] { next1, next2 })
+                {
+                    if (next == null || !next.GroupEnabled || !next.Available)
+                        continue;
+                    if (targets.Contains(next))
+                        return true;
+                    TrackNode beyond = next.GetOtherNode(exit);
+                    if (beyond != null && visited.Add((next, beyond)))
+                        queue.Enqueue((next, beyond, hops + 1));
+                }
+            }
+            return false;
         }
 
         private static float SpanSpeed(TrackSpan span)

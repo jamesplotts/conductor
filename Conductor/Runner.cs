@@ -1728,7 +1728,8 @@ namespace Conductor
         public static Location? Platform(PassengerStop stop, BaseLocomotive loco)
         {
             var plan = new Plan(loco);
-            return Platforms.StopAt(stop, loco, plan.PreferSidings, plan.TrackFor(stop.identifier));
+            PassengerStop next = Next(plan, Route(plan), stop.identifier);
+            return Platforms.StopAt(stop, loco, plan.PreferSidings, plan.TrackFor(stop.identifier), next);
         }
 
         private static Vector3 Center(PassengerStop stop)

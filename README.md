@@ -38,6 +38,10 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.11 (2026-12-06)
+- Fixed per-station **Station Track** choices reverting to `Auto` when closing the Conductor window (Railroader's `TrackSpan.id` contains `:`, which collided with the serializer delimiter). Also fixed explicit **Main** picks centering cleanly on the depot instead of applying passing-siding switch margins.
+- Fixed junction stations (such as Alarka Junction) in `Auto` mode sending trains down the wrong line's platform track: Conductor now checks forward reachability to the next stop on the route and picks a platform track that leads onward without reversing (e.g. taking the Alarka branch track when heading to Cochran/Alarka instead of the Almond track).
+
 ### 0.2.10 (2026-12-03)
 - At an end station with a wye (or run-around), Conductor now unloads arriving passengers first, turns the empty train, and pulls back into the platform to board outbound passengers facing the right way — picking up passengers who arrive during the wye turn and letting Timetable Mode trains depart on time instead of turning at departure time.
 - Fixed mixed trains (or long head-end consists with boxcars/baggage ahead of the coaches) stopping short of short platforms with a facing switch just past the end (such as Ela): when stopping before the facing switch would keep the first coach off the platform, Conductor now crosses that switch along the open main route so the coaches reach the platform.
