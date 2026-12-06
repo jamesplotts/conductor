@@ -380,7 +380,7 @@ namespace Conductor
                 return null;
             TrackSegment xOther = xArrived == xa ? xb : xArrived == xb ? xa : null;
             TrackSegment yOther = yArrived == ya ? yb : yArrived == yb ? ya : null;
-            if (xOther == null || yOther == null || !xEnter.GroupEnabled || !yEnter.GroupEnabled || exclude.Contains(xOther) || exclude.Contains(yOther))
+            if (xOther == null || yOther == null || !Wyes.OnOpenTrack(xEnter) || !Wyes.OnOpenTrack(yEnter) || exclude.Contains(xOther) || exclude.Contains(yOther))
                 return null;
             List<(TrackNode, TrackSegment)> around = WayRound(graph, y, yOther, x, xOther, exclude, out float length);
             if (around == null)
@@ -443,7 +443,7 @@ namespace Conductor
                 }
                 foreach (TrackSegment next in onward)
                 {
-                    if (next == null || exclude.Contains(next) || !next.GroupEnabled)
+                    if (next == null || exclude.Contains(next) || !Wyes.OnOpenTrack(next))
                         continue;
                     float total = so + next.GetLength();
                     if (best.TryGetValue((next, node), out float known) && known <= total)
@@ -468,7 +468,7 @@ namespace Conductor
                     continue;
                 foreach (TrackSegment branch in new[] { xa, xb })
                 {
-                    if (branch == null || !branch.GroupEnabled)
+                    if (!Wyes.OnOpenTrack(branch))
                         continue;
                     Wyes.Run run = Wyes.Walk(graph, x, branch);
                     if (run.DeadEnd || run.End == null || run.End == x || !graph.IsSwitch(run.End))
@@ -478,6 +478,8 @@ namespace Conductor
                         continue;
                     var trackSteps = WalkSteps(graph, x, branch);
                     var track = new HashSet<TrackSegment>(trackSteps.Select(s => s.segment));
+                    if (track.Any(s => !Wyes.OnOpenTrack(s)))
+                        continue;
                     Loop loop = Close(graph, x, branch, run.End, run.Last, track);
                     if (loop == null)
                         continue;

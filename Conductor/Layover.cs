@@ -1,10 +1,12 @@
 using System.Collections.Generic;
 using System.Linq;
 using Game;
+using Game.Messages;
 using Model;
 using Model.AI;
 using Model.Ops;
 using Track;
+using UI.EngineControls;
 using UnityEngine;
 
 namespace Conductor
@@ -14,7 +16,7 @@ namespace Conductor
     {
         // How far from the end station to look for somewhere to park, in meters; farther for a repair
         // track when cars need work.
-        private const float Search = 3000f;
+        private const float Search = 3500f;
         private const float RepairSearch = 8000f;
         // A car needs the shop below this condition.
         public const float WornBelow = 0.9f;
@@ -70,29 +72,50 @@ namespace Conductor
                         shops.Add((span, industry, serves, d));
                 }
             }
-            if (shops.Count > 0)
+            foreach (var shop in shops.OrderByDescending(s => s.serves).ThenBy(s => s.d))
             {
-                var shop = shops.OrderByDescending(s => s.serves).ThenBy(s => s.d).First();
+                Location spot = Platforms.FarEndFor(shop.span, loco);
+                if (!CanRouteTo(loco, train, length, spot))
+                    continue;
                 where = "at " + shop.industry.DisplayName;
                 if (shop.serves < train.Count)
                     Journal.Info($"Conductor: {loco.DisplayName}: the repair track at {shop.industry.DisplayName} works on {shop.serves} of its {train.Count} cars.");
-                return Platforms.FarEndFor(shop.span, loco);
+                return spot;
             }
             if (worn)
-                Journal.Info($"Conductor: {loco.DisplayName} has cars needing repair but no open repair track nearby holds the whole train.");
+                Journal.Info($"Conductor: {loco.DisplayName} has cars needing repair but no reachable repair track nearby holds the whole train.");
 
-            Loop siding = Turns.LoopsNear(graph, at, Search)
+            Vector3 from = graph.GetPosition(loco.LocationF);
+            foreach (Loop siding in Turns.LoopsNear(graph, at, Search)
                 .Where(l => l.Room >= length && !Occupied(graph, l, train))
-                .OrderBy(l => l.Priority).ThenBy(l => Fuel.Flat(l.Center, at)).FirstOrDefault();
-            if (siding != null)
+                .OrderBy(l => l.Priority).ThenBy(l => Fuel.Flat(l.Center, at)))
             {
-                where = "in the siding near " + stop.DisplayName;
-                Vector3 from = graph.GetPosition(loco.LocationF);
                 bool xFar = Fuel.Flat(siding.X.Position, from) > Fuel.Flat(siding.Y.Position, from);
-                return siding.ParkSpot(graph, xFar, length);
+                Location spot = siding.ParkSpot(graph, xFar, length);
+                if (!CanRouteTo(loco, train, length, spot))
+                    continue;
+                where = "in the siding near " + stop.DisplayName;
+                return spot;
             }
             where = "at " + stop.DisplayName;
             return null;
+        }
+
+        // Whether the Auto Engineer can actually route the train to this parking spot (skips tracks
+        // across unbuilt bridges or disconnected expansions).
+        private static bool CanRouteTo(BaseLocomotive loco, List<Car> train, float length, Location spot)
+        {
+            try
+            {
+                var ae = new AutoEngineerOrdersHelper(loco, new AutoEngineerPersistence(loco.KeyValueObject));
+                var waypoint = new OrderWaypoint(Graph.LocationToString(spot), null);
+                return AutoEngineerPlanner.TryPlanRoute(loco, train, length, ae.Orders.Forward, waypoint, Graph.Shared,
+                    out _, out _, out _, out _, out _);
+            }
+            catch (System.Exception)
+            {
+                return false;
+            }
         }
 
         // Whether other cars stand on a track span.

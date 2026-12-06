@@ -38,6 +38,9 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.12 (2026-12-06)
+- Fixed overnight layover trying to park on purchased-but-unbuilt track or sidings across an unbuilt bridge (such as west of Ela before the Bryson bridge is repaired): wyes, run-around loops, and layover sidings now require built (`Available`) track, `Layover` verifies each candidate repair track or siding is actually routable before sending the train there, and the layover search radius covers adjacent towns like Whittier from Ela.
+
 ### 0.2.11 (2026-12-06)
 - Fixed per-station **Station Track** choices reverting to `Auto` when closing the Conductor window (Railroader's `TrackSpan.id` contains `:`, which collided with the serializer delimiter). Also fixed explicit **Main** picks centering cleanly on the depot instead of applying passing-siding switch margins.
 - Fixed junction stations (such as Alarka Junction) in `Auto` mode sending trains down the wrong line's platform track: Conductor now checks forward reachability to the next stop on the route and picks a platform track that leads onward without reversing (e.g. taking the Alarka branch track when heading to Cochran/Alarka instead of the Almond track).

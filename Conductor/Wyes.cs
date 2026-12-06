@@ -385,7 +385,7 @@ namespace Conductor
             return Along(graph, lastFrom, last, last.GetLength() / 2f);
         }
 
-        private static bool OnOpenTrack(TrackSegment segment) => segment != null && segment.GroupEnabled;
+        public static bool OnOpenTrack(TrackSegment segment) => segment != null && segment.GroupEnabled && segment.Available;
 
         public static PassengerStop NearestStop(Vector3 at) => PassengerStop.FindAll()
             .Where(s => s.TrackSpans.Any(t => t != null))
