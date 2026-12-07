@@ -31,7 +31,7 @@
     <Message Importance="high" Text="$(AssemblyName) deployed to $(ModDevDir)" />
   </Target>
 
-  <!-- Release: bin/Conductor/ plus bin/Conductor_<version>.zip for Nexus/GitHub. -->
+  <!-- Release: bin/Conductor/ plus bin/Conductor_<version>.zip for GitHub Releases. -->
   <Target Name="PackageRelease" AfterTargets="RenderManifest" Condition="'$(Configuration)' == 'Release'">
     <PropertyGroup>
       <PackRoot>$(MSBuildThisFileDirectory)bin/</PackRoot>

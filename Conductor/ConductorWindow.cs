@@ -21,9 +21,9 @@ namespace Conductor
         private static BaseLocomotive _loco;
         // A one-off note under the fuel stops, such as why a pick didn't take.
         private static string _fuelNote;
-        // Show the NexusMods endorsement note only on the first window open after starting the game.
-        private static bool _endorseShown;
-        private static bool _showEndorse;
+        // Show the mod catalog link only on the first window open after starting the game.
+        private static bool _catalogNoteShown;
+        private static bool _showCatalogNote;
 
         public override string Identifier => "jamesplotts.conductor";
 
@@ -43,30 +43,30 @@ namespace Conductor
             }
             _loco = loco;
             _fuelNote = null;
-            if (!_endorseShown)
+            if (!_catalogNoteShown)
             {
-                _endorseShown = true;
-                _showEndorse = true;
+                _catalogNoteShown = true;
+                _showCatalogNote = true;
             }
             else
             {
-                _showEndorse = false;
+                _showCatalogNote = false;
             }
             _shared.Show();
         }
 
         public static void CloseIfOpen()
         {
-            _showEndorse = false;
+            _showCatalogNote = false;
             if (_shared != null && _shared.Window.IsShown)
                 _shared.Window.CloseWindow();
         }
 
         protected override void BuildContent(UIPanelBuilder builder)
         {
-            if (_showEndorse)
+            if (_showCatalogNote)
             {
-                builder.AddLabel("<color=#E0A040>Please endorse this mod on NexusMods - Fjolsvith</color>");
+                builder.AddLabel("<color=#E0A040>Mods & updates: https://jamesplotts.github.io/railroader-mods/</color>");
                 builder.Spacer(4f);
             }
             BaseLocomotive loco = _loco;
