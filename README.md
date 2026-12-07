@@ -40,6 +40,10 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.13 (2026-12-07)
+- Added a **Reroute** button next to **Stop** and **Turn Back** in the Conductor window: clears the Auto Engineer's active waypoint and cached route, releases switches held for the stale path, and re-issues Conductor's current move so the train plans a fresh route around any train or cars that moved into its way (and releases a stalled meet if clicked while waiting in a siding).
+- Updated `Info.json` `url` to the GitHub repository (`https://github.com/jamesplotts/conductor`).
+
 ### 0.2.12 (2026-12-06)
 - Fixed overnight layover trying to park on purchased-but-unbuilt track or sidings across an unbuilt bridge (such as west of Ela before the Bryson bridge is repaired): wyes, run-around loops, and layover sidings now require built (`Available`) track, `Layover` verifies each candidate repair track or siding is actually routable before sending the train there, and the layover search radius covers adjacent towns like Whittier from Ela.
 

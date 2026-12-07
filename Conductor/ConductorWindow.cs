@@ -112,6 +112,7 @@ namespace Conductor
                             Runner.End(loco, "Stopped.");
                             builder.Rebuild();
                         });
+                        strip.AddButton("Reroute", () => Runner.Reroute(loco));
                         if (!new Plan(loco).Timetable)
                             strip.AddButton("Turn Back", () => Runner.Reverse(loco));
                     }

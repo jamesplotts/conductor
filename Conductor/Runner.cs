@@ -395,6 +395,84 @@ namespace Conductor
             return nearest;
         }
 
+        // Drops the Auto Engineer's current cached route and re-issues Conductor's active waypoint so
+        // the Auto Engineer plans a fresh path around any trains or cars that moved into the way.
+        public static void Reroute(BaseLocomotive loco)
+        {
+            var plan = new Plan(loco);
+            if (!plan.Running || !plan.Enabled)
+                return;
+            List<Station> route = Route(plan);
+            if (route.Count < 2)
+                return;
+            var ae = new AutoEngineerOrdersHelper(loco, new AutoEngineerPersistence(loco.KeyValueObject));
+            if (ae.Mode == AutoEngineerMode.Waypoint && ae.Orders.Waypoint.HasValue)
+                ae.ClearWaypoint();
+            if (loco.AutoEngineerPlanner != null)
+                HarmonyLib.AccessTools.Method(typeof(AutoEngineerPlanner), "ClearRoute")?.Invoke(loco.AutoEngineerPlanner, null);
+            WaypointMode(loco, plan);
+            plan.Tries = 0;
+            Journal.Info($"Conductor: {loco.DisplayName} rerouting ({plan.Phase}).");
+            switch (plan.Phase)
+            {
+                case Phase.ToStation:
+                    Station station = route.FirstOrDefault(s => s.Id == plan.Station);
+                    Head(loco, plan, station != null ? station.Stop : NextFromHere(loco, plan, route));
+                    break;
+                case Phase.ToFuel:
+                    CarLoadTargetLoader loader = Fuel.Find(plan.Loader);
+                    if (loader != null)
+                        SendToFuel(loco, plan, loader);
+                    else
+                        Head(loco, plan, StationStop(plan) ?? NextFromHere(loco, plan, route));
+                    break;
+                case Phase.Meeting:
+                    if (!plan.MeetWaiting && plan.MeetSpot.Length > 0)
+                    {
+                        Order(loco, plan, new OrderWaypoint(plan.MeetSpot, null), plan.SpeedMph);
+                    }
+                    else
+                    {
+                        if (!string.IsNullOrEmpty(plan.MeetWith) && _instance != null)
+                            _instance._meetSkip[loco.id] = (plan.MeetWith, TimeWeather.Now.TotalSeconds + MeetSkip);
+                        plan.MeetWith = "";
+                        plan.MeetSiding = "";
+                        plan.MeetSpot = "";
+                        plan.MeetWaiting = false;
+                        plan.Phase = Phase.ToStation;
+                        Station target = route.FirstOrDefault(s => s.Id == plan.Station);
+                        Head(loco, plan, target != null ? target.Stop : NextFromHere(loco, plan, route));
+                    }
+                    break;
+                case Phase.Turning:
+                    string[] steps = plan.TurnMoves;
+                    if (plan.TurnStep < steps.Length && IsMove(steps[plan.TurnStep]))
+                    {
+                        plan.TurnHold = false;
+                        IssueStep(loco, plan, steps[plan.TurnStep]);
+                    }
+                    break;
+                case Phase.Layover:
+                    if (!plan.ParkedUp)
+                    {
+                        PassengerStop stop = StationStop(plan) ?? route[0].Stop;
+                        Location? spot = Layover.FindSpot(loco, stop, out string where);
+                        plan.ParkSpot = spot.HasValue ? Graph.LocationToString(spot.Value) : "";
+                        plan.ParkedAt = where;
+                        if (spot.HasValue)
+                        {
+                            Send(loco, plan, spot.Value, TurnMph(plan));
+                            plan.Status = $"Going to park for the night {where}";
+                        }
+                        else
+                        {
+                            plan.ParkedUp = true;
+                        }
+                    }
+                    break;
+            }
+        }
+
         // Turns the train around: it carries on to the station behind it.
         // Turn Back: the train goes back the way it came, to the station it last left, and runs
         // the line the other way from there. Works however far through the trip it is: heading
