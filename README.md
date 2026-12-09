@@ -40,6 +40,9 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.14 (2026-12-08)
+- Updated the first-open banner in the Conductor window to point to `railroadermods.com`.
+
 ### 0.2.13 (2026-12-07)
 - Added a **Reroute** button next to **Stop** and **Turn Back** in the Conductor window: clears the Auto Engineer's active waypoint and cached route, releases switches held for the stale path, and re-issues Conductor's current move so the train plans a fresh route around any train or cars that moved into its way (and releases a stalled meet if clicked while waiting in a siding).
 - Updated `Info.json` `url` to the GitHub repository (`https://github.com/jamesplotts/conductor`).

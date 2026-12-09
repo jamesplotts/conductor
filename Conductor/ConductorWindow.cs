@@ -66,7 +66,7 @@ namespace Conductor
         {
             if (_showCatalogNote)
             {
-                builder.AddLabel("<color=#E0A040>Mods & updates: https://jamesplotts.github.io/railroader-mods/</color>");
+                builder.AddLabel("<color=#E0A040>Find Conductor and other great mods on railroadermods.com</color>");
                 builder.Spacer(4f);
             }
             BaseLocomotive loco = _loco;
