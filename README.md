@@ -43,6 +43,7 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ### 0.2.15 (2026-12-11)
 - **Last Run Times** under Timetable Mode: how long the last end-to-end run each way took, with arrival and departure times at each station, to build a timetable from.
+- Fixed an engine cut off to turn on a wye waiting forever ("the direct way is blocked") when the only way to the wye was round its own coaches, as at Bryson. The check for something in the way now counts the train's own coaches as there.
 
 ### 0.2.14 (2026-12-08)
 - Updated the first-open banner in the Conductor window to point to `railroadermods.com`.
