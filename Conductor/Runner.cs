@@ -106,7 +106,13 @@ namespace Conductor
                     continue;
                 var plan = new Plan(loco);
                 if (plan.Running)
+                {
                     Tick(loco, plan);
+                    if (plan.Running)
+                        RunClock.Observe(loco, plan);
+                    else
+                        RunClock.Forget(loco);
+                }
             }
         }
 

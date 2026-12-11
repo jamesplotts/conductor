@@ -96,6 +96,8 @@ namespace Conductor
             get => new HashSet<string>(Split(_p["ttTrains"].StringValue, ','));
             set => _p["ttTrains"] = Value.String(string.Join(",", value ?? new HashSet<string>()));
         }
+        // The last end-to-end run each way, as RunClock writes it.
+        public string RunTimes { get => _p["runTimes"].StringValue ?? ""; set => _p["runTimes"] = Value.String(value ?? ""); }
         // The timetable train being run now, by symbol.
         public string TimetableTrain { get => _p["ttCur"].StringValue ?? ""; set => _p["ttCur"] = Value.String(value ?? ""); }
         // Game seconds the timetable train being run was taken up from: its times are the first ones

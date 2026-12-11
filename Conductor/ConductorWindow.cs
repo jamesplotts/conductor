@@ -285,6 +285,9 @@ namespace Conductor
                 p.Timetable = on;
                 window.Rebuild(); // Stations, Turn Around and the buttons change too
             }, canWrite);
+            // How long the last run each way took, end to end, to work a timetable up from.
+            section.AddLabel("Last Run Times");
+            section.AddLabel(() => RunClock.Describe(loco), UIPanelBuilder.Frequency.Periodic);
             var plan = new Plan(loco);
             if (!plan.Timetable)
             {
