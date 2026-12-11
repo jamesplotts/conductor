@@ -1,6 +1,6 @@
 # Conductor
 
-Mod Catalog: https://jamesplotts.github.io/railroader-mods/#mod=conductor
+**Download:** [railroadermods.com/mod/conductor](https://railroadermods.com/mod/conductor) (virus-scanned releases), or install and keep it updated with the [Switchyard mod manager](https://github.com/jamesplotts/switchyard).
 
 A Railroader mod for the 0.6 built-in mod loader. Download it from the [Releases](https://github.com/jamesplotts/conductor/releases) page.
 
