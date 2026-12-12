@@ -76,10 +76,11 @@ namespace Conductor
                 seen.UnionWith(theirs);
                 // A Conductor train only goes in the siding when the other one isn't already.
                 var theirPlan = new Plan(other);
-                if (theirPlan.Running && theirPlan.Enabled
-                    && (theirPlan.Phase == Phase.Meeting
-                        || (theirPlan.MeetTrains && theirPlan.Phase == Phase.ToStation && string.CompareOrdinal(loco.id, other.id) > 0)))
+                bool theyRun = theirPlan.Running && theirPlan.Enabled;
+                if (theyRun && theirPlan.Phase == Phase.Meeting)
                     continue;
+                // Two Conductor trains: the one whose id sorts first looks for the siding ahead.
+                bool deferring = theyRun && theirPlan.MeetTrains && theirPlan.Phase == Phase.ToStation && string.CompareOrdinal(loco.id, other.id) > 0;
                 List<Leg> path = PathOf(other, theirs);
                 if (path == null || !Opposing(ours, path))
                     continue;
@@ -89,7 +90,21 @@ namespace Conductor
                 if (first.Segment != null && first.At > NearEnough)
                     continue;
                 oncoming = other;
-                return Choose(graph, loco, train, ours, other, path, mph, out why);
+                if (deferring)
+                {
+                    // Leave it to them, unless they've no siding ahead either: then whichever is
+                    // nearer a siding behind it backs into it.
+                    List<Leg> theirRoute = RouteOf(other, LookAhead);
+                    List<Leg> ourPath = PathOf(loco, train);
+                    if (theirRoute == null || ourPath == null
+                        || Choose(graph, other, theirs, theirRoute, loco, ourPath, theirPlan.SpeedMph, out _) != null)
+                        return null;
+                    return BackInto(graph, loco, train, ours, other, theirs, path, theyRun, out why);
+                }
+                Meet ahead = Choose(graph, loco, train, ours, other, path, mph, out why);
+                if (ahead != null)
+                    return ahead;
+                return BackInto(graph, loco, train, ours, other, theirs, path, theyRun, out why);
             }
             return null;
         }
@@ -185,6 +200,83 @@ namespace Conductor
             // The farthest one it can make in time, so the other train waits least; else the nearest.
             var timely = options.Where(o => o.inTime).ToList();
             return timely.Count > 0 ? timely.OrderByDescending(o => o.at).First().meet : options.OrderBy(o => o.at).First().meet;
+        }
+
+        // No siding ahead: back into the nearest passing siding behind the train, if it's nearer one
+        // than the other train is (when that's a Conductor train too, it does the same sums and the
+        // nearer one goes). Null, with why, when it's the other train's to do or there's none.
+        private static Meet BackInto(Graph graph, BaseLocomotive loco, List<Car> train, List<Leg> ours, BaseLocomotive other, List<Car> theirs, List<Leg> theirPath, bool theyRun, out string why)
+        {
+            why = null;
+            Meet mine = Behind(graph, loco, train, ours, other, theirPath, out float myDist);
+            if (theyRun)
+            {
+                List<Leg> theirRoute = RouteOf(other, LookAhead);
+                List<Leg> ourPath = PathOf(loco, train);
+                float theirDist = float.MaxValue;
+                Meet theirs2 = theirRoute == null || ourPath == null ? null : Behind(graph, other, theirs, theirRoute, loco, ourPath, out theirDist);
+                if (theirs2 != null && (mine == null || theirDist < myDist || (Mathf.Approximately(theirDist, myDist) && string.CompareOrdinal(other.id, loco.id) < 0)))
+                {
+                    why = $"there's no passing siding between them that fits the train, and {other.DisplayName} is nearer one behind it ({theirs2.Where}), so it backs up";
+                    return null;
+                }
+            }
+            if (mine == null)
+            {
+                why = "there's no passing siding between them, or behind it, that fits the train";
+                return null;
+            }
+            mine.Detail = $"backing {myDist:0} m into the siding behind: {mine.Detail}";
+            Journal.Info($"Conductor: {loco.DisplayName} has no siding ahead to meet {other.DisplayName}; backing into the one behind at {mine.Where}.");
+            return mine;
+        }
+
+        // The nearest passing siding behind the train that it fits in, with the other train's way
+        // through it on one track: where to stop on the other track, and how far back it is.
+        private static Meet Behind(Graph graph, BaseLocomotive loco, List<Car> train, List<Leg> ours, BaseLocomotive other, List<Leg> theirs, out float distance)
+        {
+            distance = float.MaxValue;
+            if (ours == null || ours.Count == 0 || theirs == null)
+                return null;
+            // The train's lead end is on its route's first segment; back along the track from the other end.
+            Location endA = train[0].LocationFor(Car.LogicalEnd.A);
+            Location endB = train[train.Count - 1].LocationFor(Car.LogicalEnd.B);
+            TrackSegment ahead = ours[0].Segment;
+            Vector3 aheadAt = ours[0].Exit != null ? ours[0].Exit.Position : graph.GetPosition(endA);
+            bool aLeads = endA.segment == ahead && endB.segment != ahead
+                || (endA.segment == ahead) == (endB.segment == ahead) && Vector3.Distance(graph.GetPosition(endA), aheadAt) < Vector3.Distance(graph.GetPosition(endB), aheadAt);
+            Location lead = aLeads ? endA : endB, rear = aLeads ? endB : endA;
+            Vector3 back = graph.GetPosition(rear) - graph.GetPosition(lead);
+            TrackSegment seg = rear.segment;
+            TrackNode toward = Vector3.Dot(seg.a.Position - graph.GetPosition(rear), back) >= Vector3.Dot(seg.b.Position - graph.GetPosition(rear), back) ? seg.a : seg.b;
+            List<Leg> behind = Follow(graph, seg, toward, 4000f);
+            float length = AutoEngineerPlanner.CalculateTotalLength(train);
+            var theirSegments = new HashSet<TrackSegment>(theirs.Select(l => l.Segment));
+            foreach (Passing p in PassingSidings(graph, behind))
+            {
+                bool theyTakeTrack = p.Track.Any(theirSegments.Contains);
+                bool theyTakeAround = p.Around.Any(a => theirSegments.Contains(a.segment));
+                // Their way on has to come through here, on one track; wait on the other.
+                if (theyTakeTrack == theyTakeAround)
+                    continue;
+                bool onAround = theyTakeTrack;
+                float trackLen = onAround ? p.AroundLength : p.TrackLength;
+                float clearX = Wyes.ClearanceAt(graph, p.X), clearY = Wyes.ClearanceAt(graph, p.Y);
+                float spare = trackLen - clearX - clearY - length;
+                if (spare < 0f)
+                    continue;
+                float fromY = clearY + spare * 0.5f;
+                Location spot = Wyes.AlongBack(onAround ? p.Around : p.TrackSteps, fromY);
+                var siding = new HashSet<TrackSegment>(p.Track);
+                siding.UnionWith(p.Around.Select(a => a.segment));
+                distance = p.YAt;
+                return new Meet
+                {
+                    Other = other, Spot = spot, Siding = siding, Where = Near((p.X.Position + p.Y.Position) / 2f), OnSiding = true,
+                    Detail = $"switches {p.X.id} (clear {clearX:0} m) to {p.Y.id} (clear {clearY:0} m), track {trackLen:0} m, train {length:0} m, stop {fromY:0} m from {p.Y.id} at {Graph.LocationToString(spot)}",
+                };
+            }
+            return null;
         }
 
         // A passing siding on this train's route: in at switch X's points, along Track, out at switch Y

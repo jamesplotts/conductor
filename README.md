@@ -44,6 +44,7 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 ### 0.2.17 (2026-12-12)
 
 - **Moves over in a passing siding it's standing in:** a train stopped at a station with a track behind it (or any passing siding), with a train coming the other way onto its own track, now moves over to the other track and waits there, instead of saying there's no siding and carrying on toward it. If the other track is too short for the train, the log says so.
+- **Backs into a siding when there's none ahead:** when two trains meet head on with no passing siding between them that fits (as between Ela and Whittier), the one nearer a passing siding behind it backs into it, onto the track the other train won't use, and waits for it to pass. Both Conductor trains work it out the same way, so only one backs up; a train meeting one Conductor doesn't run backs up itself if it can.
 
 ### 0.2.16 (2026-12-11)
 - **Baggage car stays up front** when the engine has to be turned on its own: with the engine at the far end of the train, it takes the baggage car (and the observation car) round the wye with it, sets the observation car back on the rear with its platform outward, and couples on with the baggage car first behind the engine. If the wye's tail is too short for all of them, it turns what fits, as before.
