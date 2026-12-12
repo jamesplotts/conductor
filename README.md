@@ -43,6 +43,8 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ### 0.2.16 (2026-12-11)
 - **Baggage car stays up front** when the engine has to be turned on its own: with the engine at the far end of the train, it takes the baggage car (and the observation car) round the wye with it, sets the observation car back on the rear with its platform outward, and couples on with the baggage car first behind the engine. If the wye's tail is too short for all of them, it turns what fits, as before.
+- **Fixed an engine-only turn putting the engine back on the wrong end** (as at Bryson, where the train then left pushing its coaches). Which end of the passing siding the train leaves by now comes from the train itself, not from which switch is nearer the next station as the crow flies.
+- **Puts a pushing train right:** if the engine faces the right way but is at the back (baggage car on the rear, observation car leading), the whole train goes through the next wye that takes it, then the engine turns on its own: engine, baggage car, coaches, observation car. Where the wye is too short, it says so once and does it at the next station with a wye that fits. A train of plain coaches just has its engine run around, as before.
 - Fixed the "couldn't check the route" warning while an engine cut off from its coaches heads for the wye.
 
 ### 0.2.15 (2026-12-11)

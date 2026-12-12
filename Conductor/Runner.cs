@@ -992,10 +992,12 @@ namespace Conductor
             bool atEnd = at == 0 || at == route.Count - 1;
             string here = at >= 0 ? route[at].Name : plan.Station;
             Journal.Info($"Conductor: {loco.DisplayName} wye check at {here}: turn on wyes {plan.TurnOnWyes}, end of line {atEnd}, turn pending {plan.TurnPending}, already turned {plan.Turned}.");
-            if (plan.TurnOnWyes && !plan.Turned && (atEnd || plan.TurnPending))
+            bool pushingNow = plan.TurnOnWyes && IsPushing(loco, next);
+            if (plan.TurnOnWyes && ((!plan.Turned && (atEnd || plan.TurnPending)) || pushingNow))
             {
+                bool wasPending = plan.TurnPending;
                 plan.Turned = true;
-                string note = StartTurn(loco, plan, next, out bool noWyeHere);
+                string note = StartTurn(loco, plan, next, out bool noWyeHere, out bool pushing);
                 Journal.Info($"Conductor: {loco.DisplayName} wye check at {here}: {(note == null ? "turning" : noWyeHere ? "no wye here, turn pending" : note.Length == 0 ? "no turn needed" : note)}.");
                 if (note == null)
                 {
@@ -1007,6 +1009,13 @@ namespace Conductor
                     // Run on with the engine at the back and turn at the next station with a wye.
                     if (atEnd && !plan.TurnPending)
                         Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} has no wye at {route[at].Name}; it'll turn at the next station that has one.");
+                    plan.TurnPending = true;
+                }
+                else if (pushing)
+                {
+                    // Put right at the next station whose wye takes the whole train.
+                    if (!wasPending && note.Length > 0)
+                        Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} {note}");
                     plan.TurnPending = true;
                 }
                 else
@@ -1029,9 +1038,41 @@ namespace Conductor
         // Turns the train so the engine leads for the next leg: the whole train on this station's
         // wye when it fits the tail, otherwise the engine on its own (see Turns). Returns null when a
         // turn has started, "" when none is needed (or noWyeHere), or why it can't.
+        // The engine faces the next station but is at the back of the train, with a baggage or
+        // observation car that's now in the wrong place.
+        private static bool IsPushing(BaseLocomotive loco, PassengerStop next)
+        {
+            try
+            {
+                Location? platform = next != null ? Platform(next, loco) : null;
+                if (platform == null)
+                    return false;
+                Graph graph = Graph.Shared;
+                Vector3 toward = graph.GetPosition(platform.Value);
+                List<Car> train = loco.EnumerateCoupled().ToList();
+                if (!Turns.HasPlacedCars(train))
+                    return false;
+                Vector3 endA = graph.GetPosition(train[0].LocationFor(Car.LogicalEnd.A));
+                Vector3 endB = graph.GetPosition(train[train.Count - 1].LocationFor(Car.LogicalEnd.B));
+                Vector3 front = graph.GetPosition(loco.LocationF), back = graph.GetPosition(loco.LocationR);
+                Vector3 farEnd = Fuel.Flat(endA, front) > Fuel.Flat(endB, front) ? endA : endB;
+                bool atFront = Fuel.Flat(front, toward) < Fuel.Flat(farEnd, toward);
+                bool facing = Fuel.Flat(front, toward) < Fuel.Flat(back, toward);
+                return facing && !atFront;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
         private static string StartTurn(BaseLocomotive loco, Plan plan, PassengerStop next, out bool noWyeHere)
+            => StartTurn(loco, plan, next, out noWyeHere, out _);
+
+        private static string StartTurn(BaseLocomotive loco, Plan plan, PassengerStop next, out bool noWyeHere, out bool pushing)
         {
             noWyeHere = false;
+            pushing = false;
             Graph graph = Graph.Shared;
             Location? platform = Platform(next, loco);
             if (platform == null)
@@ -1069,9 +1110,23 @@ namespace Conductor
                 // The whole train: in by one leg, all the way into the tail, out by the other leg.
                 steps = Turns.WyeSteps(graph, wye, length, toward, "the train");
             }
+            else if (!needTurn && !atFront && Turns.HasPlacedCars(train))
+            {
+                // Pushing: the engine faces the right way but is at the back, so the baggage car is at the
+                // rear and the observation car leads. Running round would leave them in the wrong places.
+                // Instead the whole train goes through the wye (engine to the front, facing back), then
+                // the engine turns on its own: engine, baggage car, coaches, observation car.
+                if (wye == null || length > wye.TailRoom)
+                {
+                    pushing = true;
+                    return wye == null ? "" : $"is pushing its train; the wye at {wye.Name} is too short to turn the whole train ({wye.TailRoom:0} m of tail for {length:0} m), so it'll put it right at the next wye that fits.";
+                }
+                steps = Turns.WyeSteps(graph, wye, length, toward, "the train").ToList();
+                steps.Add("again");
+            }
             else
             {
-                steps = Turns.PlanEngine(loco, wye, toward, needTurn, plan.Parked, out string why);
+                steps = Turns.PlanEngine(loco, wye, toward, needTurn, atFront, plan.Parked, out string why);
                 if (steps == null)
                 {
                     Journal.Info($"Conductor: {loco.DisplayName} wye check: engine-only turn not possible: {why}");
@@ -1167,11 +1222,12 @@ namespace Conductor
             int next = current + 1;
             if (next < steps.Length)
             {
-                if (StepKind(steps[next]) == "replan")
+                if (StepKind(steps[next]) == "replan" || StepKind(steps[next]) == "again")
                 {
-                    // In a passing siding now: plan the turn again from here.
+                    // "replan": in a passing siding now, plan the turn again from here. "again": the whole
+                    // train has been through the wye; now turn the engine (finding a siding if need be).
                     plan.TurnMoves = null;
-                    plan.Parked = true;
+                    plan.Parked = StepKind(steps[next]) == "replan";
                     plan.Turned = false;
                     plan.TurnPending = true;
                     if (plan.TurnBeforeBoard)
@@ -1210,7 +1266,7 @@ namespace Conductor
             Leave(loco, plan, route);
         }
 
-        private static string StepKind(string step) => step.IndexOf(Turns.Sep) < 0 ? (step == "replan" ? "replan" : "go") : step.Substring(0, step.IndexOf(Turns.Sep));
+        private static string StepKind(string step) => step.IndexOf(Turns.Sep) < 0 ? (step == "replan" || step == "again" ? step : "go") : step.Substring(0, step.IndexOf(Turns.Sep));
 
         // Starts a turn step: a move, a coupling, a cut, or brakes off.
         private static void IssueStep(BaseLocomotive loco, Plan plan, string step)

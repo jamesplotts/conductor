@@ -104,7 +104,9 @@ namespace Conductor
 
         // Plans an engine-only turn. needTurn: the engine must be turned (else it only runs around).
         // Returns the steps, or null with why set.
-        public static List<string> PlanEngine(BaseLocomotive loco, Wye wye, Vector3 toward, bool needTurn, bool parked, out string why)
+        // atFront: the engine is already at the end of the train the train leaves by (worked out by the
+        // caller from the train's own ends, which is reliable even when the next station is far off).
+        public static List<string> PlanEngine(BaseLocomotive loco, Wye wye, Vector3 toward, bool needTurn, bool atFront, bool parked, out string why)
         {
             why = null;
             Graph graph = Graph.Shared;
@@ -135,12 +137,15 @@ namespace Conductor
                 }
                 return Park(graph, loco, cars, power, powerLength, out why);
             }
-            // F: the switch on the side the train leaves by. B: the other.
-            bool xIsF = Fuel.Flat(loop.X.Position, toward) < Fuel.Flat(loop.Y.Position, toward);
+            // F: the switch on the side the train leaves by. B: the other. The engine is at one end of the
+            // loop; whether that's the leaving end comes from the train itself (atFront), not from which
+            // switch is nearer the next station as the crow flies, which can mislead on a curving line.
+            Vector3 enginePos = graph.GetPosition(loco.LocationF);
+            bool engineAtX = Fuel.Flat(enginePos, loop.X.Position) < Fuel.Flat(enginePos, loop.Y.Position);
+            bool xIsF = atFront ? engineAtX : !engineAtX;
             var f = new Side(loop, xIsF);
             var b = new Side(loop, !xIsF);
-            Vector3 enginePos = graph.GetPosition(loco.LocationF);
-            Side engineSide = Fuel.Flat(enginePos, f.Node.Position) < Fuel.Flat(enginePos, b.Node.Position) ? f : b;
+            Side engineSide = atFront ? f : b;
             Side wyeSide = wye == null ? null : Fuel.Flat(wye.Center, f.Node.Position) < Fuel.Flat(wye.Center, b.Node.Position) ? f : b;
             if (needTurn && wye == null)
             {
@@ -321,6 +326,9 @@ namespace Conductor
                 ? graph.LocationByMoving(car.LocationF, 0.5f, false, true)
                 : graph.LocationByMoving(car.LocationR, -0.5f, false, true).Flipped();
         }
+
+        // Whether the train has a baggage or observation car, whose places in the train matter.
+        public static bool HasPlacedCars(IEnumerable<Car> cars) => cars.Any(c => c.CarType == Baggage || c.CarType == Observation);
 
         private static bool IsPower(Car car) => car.CarType.IsLocomotive || car.CarType.IsTender;
 
