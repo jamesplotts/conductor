@@ -41,6 +41,10 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.16 (2026-12-11)
+- **Baggage car stays up front** when the engine has to be turned on its own: with the engine at the far end of the train, it takes the baggage car (and the observation car) round the wye with it, sets the observation car back on the rear with its platform outward, and couples on with the baggage car first behind the engine. If the wye's tail is too short for all of them, it turns what fits, as before.
+- Fixed the "couldn't check the route" warning while an engine cut off from its coaches heads for the wye.
+
 ### 0.2.15 (2026-12-11)
 - **Last Run Times** under Timetable Mode: how long the last end-to-end run each way took, with arrival and departure times at each station, to build a timetable from.
 - Fixed an engine cut off to turn on a wye waiting forever ("the direct way is blocked") when the only way to the wye was round its own coaches, as at Bryson. The check for something in the way now counts the train's own coaches as there.

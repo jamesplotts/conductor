@@ -1307,8 +1307,11 @@ namespace Conductor
                 // "Clear track" means no other cars, but the train's own coaches, left standing while
                 // the engine turns, are still there: an engine can't run through them, so a route
                 // that would isn't the direct way.
-                HashSet<Car> ignore = OthersThanOwnCoaches(loco, new Plan(loco), out bool ownCoachesApart);
-                if (Graph.Shared.FindRoute(start, end, HeuristicCosts.AutoEngineer, free, out _, ownCoachesApart, length, 0f, 5000, ignore, null, null, false, startEnd))
+                HashSet<Car> ignore = OthersThanOwnCoaches(loco, new Plan(loco), out HashSet<Car> ownCoaches);
+                // With car checking on, the search needs both sets: the cars it may pass through
+                // (everything else) and the ones it can't (the coaches).
+                if (Graph.Shared.FindRoute(start, end, HeuristicCosts.AutoEngineer, free, out _, ownCoaches != null, length, 0f, 5000,
+                        ignore, ownCoaches ?? new HashSet<Car>(), null, false, startEnd))
                     clear = Reversals(free);
                 if (withCars > clear)
                 {
@@ -1328,9 +1331,9 @@ namespace Conductor
 
         // Every car except the train's own coaches, when the engine is cut off from them for a turn
         // (found from the car the turn couples back onto); null when they're still coupled.
-        private static HashSet<Car> OthersThanOwnCoaches(BaseLocomotive loco, Plan plan, out bool apart)
+        private static HashSet<Car> OthersThanOwnCoaches(BaseLocomotive loco, Plan plan, out HashSet<Car> own)
         {
-            apart = false;
+            own = null;
             string coachId = plan.TurnMoves.Where(m => StepKind(m) == "couple").Select(m => m.Split(Turns.Sep))
                 .Where(p => p.Length > 2).Select(p => p[2]).LastOrDefault();
             if (string.IsNullOrEmpty(coachId) || !TrainController.Shared.TryGetCarForId(coachId, out Car coach))
@@ -1338,9 +1341,9 @@ namespace Conductor
             var mine = new HashSet<Car>(loco.EnumerateCoupled());
             if (mine.Contains(coach))
                 return null;
-            var own = new HashSet<Car>(coach.EnumerateCoupled());
-            apart = true;
-            return new HashSet<Car>(TrainController.Shared.Cars.Where(c => c != null && !own.Contains(c)));
+            own = new HashSet<Car>(coach.EnumerateCoupled());
+            HashSet<Car> coaches = own;
+            return new HashSet<Car>(TrainController.Shared.Cars.Where(c => c != null && !coaches.Contains(c)));
         }
 
         // Changes of direction along a route, not counting one right at the start (setting back after a stop).

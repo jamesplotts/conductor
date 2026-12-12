@@ -68,6 +68,8 @@ namespace Conductor
         public const char Sep = '>';
         // The game's car type for an observation car.
         private const string Observation = "PBO";
+        // And for a baggage car, which goes first behind the engine.
+        private const string Baggage = "CBS";
         // How far from a station to look for a passing loop to turn the train in, in meters.
         private const float LoopSearch = 2500f;
 
@@ -150,8 +152,22 @@ namespace Conductor
             Car obs = coaches.Last();
             bool carryObs = needTurn && engineSide == b && coaches.Count >= 2 && obs.CarType == Observation
                 && !obs[obs.EndToLogical(Car.End.R)].IsCoupled;
-            float obsLength = carryObs ? AutoEngineerPlanner.CalculateTotalLength(power.Concat(new[] { obs }).ToList()) : powerLength;
-            float longest = Mathf.Max(powerLength, obsLength);
+            // A baggage car behind the engine stays with it, so it ends up first behind the engine again.
+            // That needs the wye to turn it too (a run-around alone would leave it ahead of the engine).
+            Car bag = coaches[0];
+            bool carryBag = needTurn && engineSide == b && bag.CarType == Baggage && coaches.Count >= (carryObs ? 3 : 2);
+            float bagLength = AutoEngineerPlanner.CalculateTotalLength(power.Concat(new[] { bag }).ToList());
+            float allLength = AutoEngineerPlanner.CalculateTotalLength(power.Concat(new[] { bag, obs }).ToList());
+            if (carryBag && wye != null && wye.TailRoom < (carryObs ? allLength : bagLength))
+            {
+                Journal.Info($"Conductor: {loco.DisplayName} turning at {wye.Name}: the wye's tail holds {wye.TailRoom:0} m, too short to take the baggage car round too ({(carryObs ? allLength : bagLength):0} m); it stays where it is.");
+                carryBag = false;
+            }
+            if (carryBag && !carryObs && coaches.Last().CarType == Observation)
+                carryBag = false; // the observation car would end up between the baggage car and the engine
+            float moving = carryBag ? bagLength : powerLength;
+            float obsLength = carryObs ? (carryBag ? allLength : AutoEngineerPlanner.CalculateTotalLength(power.Concat(new[] { obs }).ToList())) : powerLength;
+            float longest = Mathf.Max(moving, obsLength);
             float aroundRoom = loop.AroundRoom(graph);
             if (aroundRoom < longest)
             {
@@ -167,6 +183,33 @@ namespace Conductor
             {
                 why = "can't run around its train: there's no room past one end of the passing siding; running on as it is.";
                 return null;
+            }
+
+            if (carryBag)
+            {
+                // Engine and baggage car run around to the observation car (if any), take it through the
+                // wye, set it on the far end platform outward, and run around again to couple on the front:
+                // engine, baggage car, coaches, observation car.
+                var withBag = new List<string> { Cut(bag, false, "Turning: cutting off the engine and baggage car") };
+                List<Car> middle = coaches.Skip(1).Take(coaches.Count - (carryObs ? 2 : 1)).ToList();
+                if (carryObs)
+                {
+                    withBag.AddRange(RunAround(graph, loop, b, f, bagLength, "fetching the observation car"));
+                    withBag.Add(Couple(CouplerAt(graph, obs, f), obs, "Turning: coupling to the observation car"));
+                    withBag.Add(Cut(obs, false, "Turning: cutting off the observation car"));
+                    withBag.AddRange(Route(graph, loop, f, b, wyeSide, wye, true, allLength, "with the baggage and observation cars"));
+                    withBag.Add(Couple(CouplerAt(graph, middle[0], b), middle[0], "Turning: setting the observation car on the rear"));
+                    withBag.Add(Cut(obs, true, "Turning: cutting off the engine and baggage car"));
+                    withBag.AddRange(RunAround(graph, loop, b, f, bagLength, "running around the train"));
+                }
+                else
+                {
+                    withBag.AddRange(Route(graph, loop, b, f, wyeSide, wye, true, bagLength, "with the baggage car"));
+                }
+                Car front = middle[middle.Count - 1];
+                withBag.Add(Couple(CouplerAt(graph, front, f), front, "Turning: coupling on the front"));
+                withBag.Add("release" + Sep + "Turning: brakes off");
+                return withBag;
             }
 
             var steps = new List<string> { Cut(power.Last(), false, "Turning: cutting off the engine") };
