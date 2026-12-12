@@ -1110,18 +1110,23 @@ namespace Conductor
                 // The whole train: in by one leg, all the way into the tail, out by the other leg.
                 steps = Turns.WyeSteps(graph, wye, length, toward, "the train");
             }
+            else if (needTurn && !atFront && wye.Loop != null)
+            {
+                // Too long for the tail, but the tail runs on round a loop: the whole train goes round.
+                steps = Turns.LoopSteps(graph, wye, length, "the train");
+            }
             else if (!needTurn && !atFront && Turns.HasPlacedCars(train))
             {
                 // Pushing: the engine faces the right way but is at the back, so the baggage car is at the
                 // rear and the observation car leads. Running round would leave them in the wrong places.
                 // Instead the whole train goes through the wye (engine to the front, facing back), then
                 // the engine turns on its own: engine, baggage car, coaches, observation car.
-                if (wye == null || length > wye.TailRoom)
+                if (wye == null || (length > wye.TailRoom && wye.Loop == null))
                 {
                     pushing = true;
                     return wye == null ? "" : $"is pushing its train; the wye at {wye.Name} is too short to turn the whole train ({wye.TailRoom:0} m of tail for {length:0} m), so it'll put it right at the next wye that fits.";
                 }
-                steps = Turns.WyeSteps(graph, wye, length, toward, "the train").ToList();
+                steps = length <= wye.TailRoom ? Turns.WyeSteps(graph, wye, length, toward, "the train").ToList() : Turns.LoopSteps(graph, wye, length, "the train");
                 steps.Add("again");
             }
             else

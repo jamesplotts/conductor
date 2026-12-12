@@ -18,6 +18,13 @@ namespace Conductor
         public Leg LegA, LegB;
         // How much train fits in the tail clear of the tail switch, in meters.
         public float TailRoom;
+        // A turning loop off the tail, if the tail runs on round and back into the line (as with a
+        // balloon-track mod at Bryson): the track from the tail switch to where it joins again, and the
+        // way on from that switch. A whole train of any length turns by running round it.
+        public List<(TrackNode from, TrackSegment segment)> Loop;
+        public float LoopLength;
+        public TrackNode LoopEnd;
+        public TrackSegment LoopExit;
         public string Name;
         // The station the wye belongs to: the one nearest it.
         public string StopId;
@@ -175,6 +182,7 @@ namespace Conductor
                 wye.StopId = nearest?.identifier;
                 wye.Legs = legs;
                 wye.Size = legs.Sum(l => l.Length);
+                FindLoop(graph, wye);
                 result.Add(wye);
             }
             // A leg allowed through other switches can make a bigger triangle around a real wye: at
@@ -191,7 +199,8 @@ namespace Conductor
             }
             result = kept;
             foreach (Wye wye in result)
-                Journal.Info($"Conductor: wye near {wye.Name}: main switches {wye.MainA.id} and {wye.MainB.id}, tail switch {wye.Tail.id}; tail holds {wye.TailRoom:0} m of train.");
+                Journal.Info($"Conductor: wye near {wye.Name}: main switches {wye.MainA.id} and {wye.MainB.id}, tail switch {wye.Tail.id}; tail holds {wye.TailRoom:0} m of train"
+                    + (wye.Loop != null ? $"; turning loop of {wye.LoopLength:0} m off the tail, rejoining at {wye.LoopEnd.id}." : "."));
             return result;
         }
 
@@ -313,7 +322,76 @@ namespace Conductor
         // The ways from a switch along one of its routes to other switches, each coming in on one of
         // that switch's diverging routes, without reversing: through plain joints, and on through any
         // switch in between whichever way it can be set. Up to LegLimit long.
-        private static List<Leg> Legs(Graph graph, TrackNode from, TrackSegment first)
+        // The longest turning loop looked for, in meters.
+        private const float LoopLimit = 4000f;
+
+        // A turning loop: a way on from the tail, without reversing, that joins other track at a switch
+        // (coming in on a diverging route) from where the track behind leads back to the wye's main
+        // switches without using the tail. A passing siding on the tail joins back onto the tail itself,
+        // so it doesn't count.
+        private static void FindLoop(Graph graph, Wye wye)
+        {
+            try
+            {
+                var corners = new HashSet<TrackNode> { wye.Tail, wye.MainA, wye.MainB };
+                foreach (Leg leg in Legs(graph, wye.Tail, wye.TailOut, LoopLimit).OrderBy(l => l.Length))
+                {
+                    if (corners.Contains(leg.End) || leg.Steps.Skip(1).Any(st => corners.Contains(st.from)))
+                        continue;
+                    if (!graph.DecodeSwitchAt(leg.End, out TrackSegment enter, out TrackSegment a, out TrackSegment b))
+                        continue;
+                    TrackSegment joined = leg.Last == a ? b : a;
+                    if (!OnOpenTrack(enter) || !Reaches(graph, leg.End, joined, new HashSet<TrackNode> { wye.MainA, wye.MainB }, wye.Tail, 3000f))
+                        continue;
+                    wye.Loop = leg.Steps;
+                    wye.LoopLength = leg.Length;
+                    wye.LoopEnd = leg.End;
+                    wye.LoopExit = enter;
+                    return;
+                }
+            }
+            catch (System.Exception ex)
+            {
+                Journal.Warning($"Conductor: couldn't check {wye.Name}'s wye for a turning loop: {ex.Message}");
+            }
+        }
+
+        // Whether any way on from a node along a segment, without reversing, reaches one of the targets
+        // within the limit, not passing through avoid.
+        private static bool Reaches(Graph graph, TrackNode from, TrackSegment first, HashSet<TrackNode> targets, TrackNode avoid, float limit)
+        {
+            var stack = new Stack<(TrackNode at, TrackSegment segment, float length)>();
+            var seen = new HashSet<(TrackNode, TrackSegment)>();
+            stack.Push((from, first, 0f));
+            for (int guard = 0; stack.Count > 0 && guard < 6000; guard++)
+            {
+                (TrackNode at, TrackSegment segment, float length) = stack.Pop();
+                if (segment == null || !OnOpenTrack(segment) || !seen.Add((at, segment)))
+                    continue;
+                TrackNode next = segment.GetOtherNode(at);
+                float total = length + segment.GetLength();
+                if (targets.Contains(next))
+                    return true;
+                if (next == avoid || total > limit)
+                    continue;
+                IReadOnlyList<TrackSegment> connected = graph.SegmentsConnectedTo(next);
+                if (connected.Count == 2)
+                    stack.Push((next, connected[0] == segment ? connected[1] : connected[0], total));
+                else if (graph.IsSwitch(next) && graph.DecodeSwitchAt(next, out TrackSegment enter, out TrackSegment a, out TrackSegment b))
+                {
+                    if (segment == enter)
+                    {
+                        stack.Push((next, a, total));
+                        stack.Push((next, b, total));
+                    }
+                    else
+                        stack.Push((next, enter, total));
+                }
+            }
+            return false;
+        }
+
+        private static List<Leg> Legs(Graph graph, TrackNode from, TrackSegment first, float limit = LegLimit)
         {
             var result = new List<Leg>();
             var stack = new Stack<Leg>();
@@ -324,7 +402,7 @@ namespace Conductor
                 Leg leg = stack.Pop();
                 (TrackNode at, TrackSegment segment) = leg.Steps[leg.Steps.Count - 1];
                 float length = leg.Length + segment.GetLength();
-                if (length > LegLimit)
+                if (length > limit)
                     continue;
                 TrackNode next = segment.GetOtherNode(at);
                 if (next == from || leg.Steps.Any(st => st.from == next))

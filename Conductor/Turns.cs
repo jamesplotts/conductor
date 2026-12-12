@@ -102,6 +102,18 @@ namespace Conductor
             };
         }
 
+        // A whole train round a turning loop off a wye's tail: in through a leg and the tail, round the
+        // loop (via points along it so the Auto Engineer goes round it, not back the way it came), and out
+        // past the switch where it rejoins, clear of it.
+        public static List<string> LoopSteps(Graph graph, Wye wye, float length, string what)
+        {
+            var steps = new List<string>();
+            foreach (float part in new[] { 0.25f, 0.5f, 0.75f })
+                steps.Add(Via(Wyes.AlongFront(wye.Loop, wye.LoopLength * part), $"Turning {what} round the loop at {wye.Name}"));
+            steps.Add(Go(Wyes.AlongRoute(graph, wye.LoopEnd, wye.LoopExit, length + Wyes.Clearance), $"Turning {what}: out of the loop at {wye.Name}"));
+            return steps;
+        }
+
         // Plans an engine-only turn. needTurn: the engine must be turned (else it only runs around).
         // Returns the steps, or null with why set.
         // atFront: the engine is already at the end of the train the train leaves by (worked out by the
