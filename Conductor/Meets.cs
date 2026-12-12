@@ -131,12 +131,22 @@ namespace Conductor
                     var standing = new HashSet<TrackSegment>(train.SelectMany(c => new[] { c.LocationF.segment, c.LocationR.segment }));
                     bool theyGoRound = here.Around.Any(a => theirSegments.ContainsKey(a.segment));
                     bool theyHitUs = standing.Any(theirSegments.ContainsKey);
+                    var siding = new HashSet<TrackSegment>(standing);
+                    siding.UnionWith(here.Around.Select(a => a.segment));
                     if (theyGoRound && !theyHitUs)
-                    {
-                        var siding = new HashSet<TrackSegment>(standing);
-                        siding.UnionWith(here.Around.Select(a => a.segment));
                         return new Meet { Other = other, Spot = null, Siding = siding, Where = Near(here.Center), OnSiding = true };
+                    // They're coming onto the track this train stands on (at a station with a track
+                    // behind it, say) and not the other one: move over to the other track and wait there.
+                    float room = here.AroundRoom(graph);
+                    if (theyHitUs && !theyGoRound && room >= length)
+                    {
+                        float clearX = Wyes.ClearanceAt(graph, here.X);
+                        Location spot = Wyes.AlongBack(here.Around, clearX + (room - length) * 0.5f);
+                        string detail = $"standing on their track; moving over to the other track of the loop between {here.X.id} and {here.Y.id} ({here.AroundLength:0} m, room {room:0} m, train {length:0} m), stop at {Graph.LocationToString(spot)}";
+                        return new Meet { Other = other, Spot = spot, Siding = siding, Where = Near(here.Center), OnSiding = true, Detail = detail };
                     }
+                    if (theyHitUs && !theyGoRound)
+                        Journal.Info($"Conductor: {loco.DisplayName} stands on {other.DisplayName}'s track in the loop between {here.X.id} and {here.Y.id}, but the other track holds {room:0} m and the train is {length:0} m.");
                 }
             }
 
