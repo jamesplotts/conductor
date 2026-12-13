@@ -173,24 +173,29 @@ namespace Conductor
         }
 
         // Near the far end of a track span (e.g. an overnight repair track), seen along the track from
-        // the train, staying clear of any dead-end bumper.
-        public static Location FarEndFor(TrackSpan span, BaseLocomotive loco)
+        // the train, staying clear of any dead-end bumper or facing switch. Also reports the usable
+        // distance from the span's entry end to that stopping point.
+        public static Location FarEndFor(TrackSpan span, BaseLocomotive loco, out float usable)
         {
             Graph graph = Graph.Shared;
             List<Car> train = loco.EnumerateCoupled().ToList();
             float length = AutoEngineerPlanner.CalculateTotalLength(train);
             SpanChain chain = SpanChain.Build(graph, span);
             if (chain == null)
+            {
+                usable = 0f;
                 return span.lower.Value;
+            }
             Approach approach = DeduceApproach(graph, chain, loco, train, length);
             if (!approach.UpperFar)
                 chain = chain.Reversed();
             OutwardPath past = WalkOutward(graph, chain, BumperClearance);
             float total = chain.Length;
-            float inset = Mathf.Min(5f, total / 4f);
+            float inset = Mathf.Min(1f, total / 4f);
             float minBackoff = -Mathf.Min(BumperClearance, total / 2f);
-            float target = Mathf.Min(total - inset, total + Mathf.Max(minBackoff, past.Limit));
-            return PointAt(chain, past, Mathf.Clamp(target, 0f, total));
+            float target = Mathf.Clamp(Mathf.Min(total - inset, total + Mathf.Max(minBackoff, past.Limit)), 0f, total);
+            usable = target;
+            return PointAt(chain, past, target);
         }
 
         // Where to stop on a platform span: centered on the station building when loaded (keeping the

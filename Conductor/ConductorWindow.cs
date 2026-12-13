@@ -422,7 +422,7 @@ namespace Conductor
                 var p = new Plan(loco);
                 p.ResumeMinutes = m;
             }));
-            section.AddLabel("<size=85%>Reaching an end of the line at or after the last run's start time, the train lets everyone off, takes nobody on, and parks: on an engine repair track nearby that takes this engine and holds the whole train (the shop works on it overnight), else in a siding nearby, else at the station. At the resume time it comes back to the station and starts the day's service.</size>");
+            section.AddLabel("<size=85%>Reaching an end of the line at or after the last run's start time, the train lets everyone off, takes nobody on, and parks: on a nearby repair track that gets the most cars onto it (the shop works on them overnight), else in a siding nearby, else at the station. At the resume time it comes back to the station and starts the day's service.</size>");
         }
 
         private static void Turning(UIPanelBuilder section, BaseLocomotive loco, bool canWrite)

@@ -6,6 +6,7 @@ using Model;
 using Model.AI;
 using Model.Ops;
 using Track;
+using Track.Search;
 using UI.EngineControls;
 using UnityEngine;
 
@@ -14,10 +15,14 @@ namespace Conductor
     // Laying a train up overnight: when it's night by the train's settings, and where to park.
     internal static class Layover
     {
-        // How far from the end station to look for somewhere to park, in meters; farther for a repair
-        // track when cars need work.
+        // How far from the end station to look for a passing siding, in meters.
         private const float Search = 3500f;
-        private const float RepairSearch = 8000f;
+        // How far to look for a nearby repair track (covers neighboring-town engine service, e.g.
+        // Sylva to Dillsboro), and how far to expand when cars actually need shop work.
+        private const float RepairSearchNear = 4500f;
+        private const float RepairSearchWorn = 8000f;
+        // Skip tiny marker/degenerate spans that can't meaningfully hold a car.
+        private const float MinRepairSpan = 10f;
         // A car needs the shop below this condition.
         public const float WornBelow = 0.9f;
 
@@ -40,9 +45,10 @@ namespace Conductor
             return $"{(h % 12 == 0 ? 12 : h % 12)}:{m:00} {(h < 12 ? "am" : "pm")}";
         }
 
-        // Where to park for the night: on an engine repair track nearby that takes this engine and holds
-        // the whole train, so the shop works on it overnight; else on a passing siding nearby (the siding
-        // rather than the main); else null, to stay at the station. where says which, for the status line.
+        // Where to park for the night: on a nearby repair track that gets the most cars onto it
+        // (even if the tail overhangs the yard lead), so the shop works on them overnight; else on a
+        // passing siding nearby (the siding rather than the main); else null, to stay at the station.
+        // where says which, for the status line.
         public static Location? FindSpot(BaseLocomotive loco, PassengerStop stop, out string where)
         {
             Graph graph = Graph.Shared;
@@ -51,39 +57,16 @@ namespace Conductor
             TrackSpan platform = stop.TrackSpans.FirstOrDefault(t => t != null);
             Vector3 at = platform != null ? platform.GetCenterPoint() : graph.GetPosition(loco.LocationF);
 
-            // Repair tracks, scored by how many of this train's cars they work on (engine, tender, coaches:
-            // worn coaches cost the railroad its passenger reputation). Farther afield when cars need it.
+            // Repair tracks within normal range first (e.g. local roundhouse or neighboring-town engine
+            // service like Sylva -> Dillsboro); only search farther afield if cars actually need work.
             bool worn = train.Any(NeedsWork);
-            var shops = new List<(TrackSpan span, Industry industry, int serves, float d)>();
-            foreach (RepairTrack repair in OpsController.Shared.AllIndustryComponents.OfType<RepairTrack>())
-            {
-                Industry industry = repair.Industry;
-                if (industry == null || !industry.IsProgressionEnabled || !industry.IsTrackReachable)
-                    continue;
-                int serves = train.Count(c => Serves(repair, c));
-                if (serves == 0)
-                    continue;
-                foreach (TrackSpan span in repair.TrackSpans)
-                {
-                    if (span == null || !span.lower.HasValue || !span.upper.HasValue || span.Length < length)
-                        continue;
-                    float d = Fuel.Flat(span.GetCenterPoint(), at);
-                    if (d <= (worn ? RepairSearch : Search) && !Occupied(span, train))
-                        shops.Add((span, industry, serves, d));
-                }
-            }
-            foreach (var shop in shops.OrderByDescending(s => s.serves).ThenBy(s => s.d))
-            {
-                Location spot = Platforms.FarEndFor(shop.span, loco);
-                if (!CanRouteTo(loco, train, length, spot))
-                    continue;
-                where = "at " + shop.industry.DisplayName;
-                if (shop.serves < train.Count)
-                    Journal.Info($"Conductor: {loco.DisplayName}: the repair track at {shop.industry.DisplayName} works on {shop.serves} of its {train.Count} cars.");
-                return spot;
-            }
+            Location? repairSpot = FindBestRepairTrack(graph, loco, train, length, at, RepairSearchNear, out where);
+            if (!repairSpot.HasValue && worn)
+                repairSpot = FindBestRepairTrack(graph, loco, train, length, at, RepairSearchWorn, out where);
+            if (repairSpot.HasValue)
+                return repairSpot;
             if (worn)
-                Journal.Info($"Conductor: {loco.DisplayName} has cars needing repair but no reachable repair track nearby holds the whole train.");
+                Journal.Info($"Conductor: {loco.DisplayName} has cars needing repair but no reachable, open repair track is nearby.");
 
             Vector3 from = graph.GetPosition(loco.LocationF);
             foreach (Loop siding in Turns.LoopsNear(graph, at, Search)
@@ -92,7 +75,7 @@ namespace Conductor
             {
                 bool xFar = Fuel.Flat(siding.X.Position, from) > Fuel.Flat(siding.Y.Position, from);
                 Location spot = siding.ParkSpot(graph, xFar, length);
-                if (!CanRouteTo(loco, train, length, spot))
+                if (!CanRouteTo(loco, train, length, spot, out _))
                     continue;
                 where = "in the siding near " + stop.DisplayName;
                 return spot;
@@ -101,20 +84,112 @@ namespace Conductor
             return null;
         }
 
-        // Whether the Auto Engineer can actually route the train to this parking spot (skips tracks
-        // across unbuilt bridges or disconnected expansions).
-        private static bool CanRouteTo(BaseLocomotive loco, List<Car> train, float length, Location spot)
+        // Among all reachable, unoccupied repair tracks within maxRange, pick the one that gets the
+        // most serviceable cars of this train onto the repair track (breaking ties by fully-inside
+        // cars, whole-train fit, longest usable track, then nearest).
+        private static Location? FindBestRepairTrack(Graph graph, BaseLocomotive loco, List<Car> train,
+            float length, Vector3 at, float maxRange, out string where)
         {
+            where = null;
+            var candidates = new List<(TrackSpan span, Industry industry, Location spot, int onTrack, int fullOnTrack, bool fitsWhole, float usable, float d)>();
+            foreach (RepairTrack repair in OpsController.Shared.AllIndustryComponents.OfType<RepairTrack>())
+            {
+                Industry industry = repair.Industry;
+                if (industry == null || !industry.IsProgressionEnabled || !industry.IsTrackReachable)
+                    continue;
+                if (!train.Any(c => Serves(repair, c)))
+                    continue;
+                foreach (TrackSpan span in repair.TrackSpans)
+                {
+                    if (span == null || !span.lower.HasValue || !span.upper.HasValue || span.Length < MinRepairSpan)
+                        continue;
+                    float d = Fuel.Flat(span.GetCenterPoint(), at);
+                    if (d > maxRange || Occupied(span, train))
+                        continue;
+                    Location spot = Platforms.FarEndFor(span, loco, out float usable);
+                    if (usable <= 0f || !CanRouteTo(loco, train, length, spot, out List<RouteSearch.Step> route))
+                        continue;
+                    ConsistEnd lead = LeadingEnd(graph, train, spot, route);
+                    CountCarsOnTrack(repair, loco, lead, usable, out int onTrack, out int fullOnTrack);
+                    if (onTrack <= 0)
+                        continue;
+                    candidates.Add((span, industry, spot, onTrack, fullOnTrack, usable >= length, usable, d));
+                }
+            }
+            if (candidates.Count == 0)
+                return null;
+
+            var best = candidates
+                .OrderByDescending(c => c.onTrack)
+                .ThenByDescending(c => c.fullOnTrack)
+                .ThenByDescending(c => c.fitsWhole)
+                .ThenByDescending(c => c.usable)
+                .ThenBy(c => c.d)
+                .First();
+            where = "at " + best.industry.DisplayName;
+            if (best.onTrack < train.Count)
+                Journal.Info($"Conductor: {loco.DisplayName}: parking on a {best.span.Length:0} m repair track at {best.industry.DisplayName} ({best.onTrack} of {train.Count} cars on track).");
+            else if (!best.fitsWhole)
+                Journal.Info($"Conductor: {loco.DisplayName}: parking on a {best.span.Length:0} m repair track at {best.industry.DisplayName} (all {train.Count} cars on track).");
+            return best.spot;
+        }
+
+        private static ConsistEnd LeadingEnd(Graph graph, List<Car> train, Location spot, List<RouteSearch.Step> route)
+        {
+            if (route != null && route.Count > 0)
+                return route[route.Count - 1].LeadingEnd;
+            Vector3 toward = graph.GetPosition(spot);
+            Vector3 endA = graph.GetPosition(train[0].LocationFor(Car.LogicalEnd.A));
+            Vector3 endB = graph.GetPosition(train[train.Count - 1].LocationFor(Car.LogicalEnd.B));
+            return Fuel.Flat(endA, toward) <= Fuel.Flat(endB, toward) ? ConsistEnd.A : ConsistEnd.B;
+        }
+
+        // How many serviceable cars of this train sit on the repair span (onTrack: overlapping by at
+        // least 1 m, since RepairTrack services every car overlapping its span; fullOnTrack: wholly
+        // inside the usable length), walking back from the end that enters first.
+        private static void CountCarsOnTrack(RepairTrack repair, BaseLocomotive loco, ConsistEnd lead,
+            float usable, out int onTrack, out int fullOnTrack)
+        {
+            onTrack = 0;
+            fullOnTrack = 0;
+            if (usable <= 0f)
+                return;
+            List<Car> fromLeading = loco.EnumerateCoupled(lead == ConsistEnd.A ? Car.LogicalEnd.A : Car.LogicalEnd.B).ToList();
+            float used = 0f;
+            foreach (Car car in fromLeading)
+            {
+                if (used + 1f >= usable)
+                    break;
+                if (Serves(repair, car))
+                {
+                    onTrack++;
+                    if (used + car.carLength <= usable)
+                        fullOnTrack++;
+                }
+                used += car.carLength;
+            }
+        }
+
+        // Whether the Auto Engineer can actually route the train to this parking spot (skips tracks
+        // across unbuilt bridges, turntable stalls, or disconnected expansions).
+        private static bool CanRouteTo(BaseLocomotive loco, List<Car> train, float length, Location spot, out List<RouteSearch.Step> route)
+        {
+            route = null;
+            LogRouteRefusals.Suppress = true;
             try
             {
                 var ae = new AutoEngineerOrdersHelper(loco, new AutoEngineerPersistence(loco.KeyValueObject));
                 var waypoint = new OrderWaypoint(Graph.LocationToString(spot), null);
                 return AutoEngineerPlanner.TryPlanRoute(loco, train, length, ae.Orders.Forward, waypoint, Graph.Shared,
-                    out _, out _, out _, out _, out _);
+                    out _, out route, out _, out _, out _);
             }
             catch (System.Exception)
             {
                 return false;
+            }
+            finally
+            {
+                LogRouteRefusals.Suppress = false;
             }
         }
 

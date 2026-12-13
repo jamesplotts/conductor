@@ -12,11 +12,15 @@ namespace Conductor
     [HarmonyPatch(typeof(AutoEngineerPlanner), nameof(AutoEngineerPlanner.TryPlanRoute))]
     internal static class LogRouteRefusals
     {
+        // Set while Conductor probes candidate layover tracks so unroutable turntable stalls
+        // or blocked spurs don't clutter the Conductor Log.
+        internal static bool Suppress;
+
         private static void Postfix(BaseLocomotive locomotive, OrderWaypoint waypoint, bool __result, string message, float routeDistance)
         {
             try
             {
-                if (!Conducted.Is(locomotive))
+                if (Suppress || !Conducted.Is(locomotive))
                     return;
                 if (__result)
                     return;
