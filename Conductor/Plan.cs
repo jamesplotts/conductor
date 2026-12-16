@@ -91,6 +91,9 @@ namespace Conductor
         public bool LayUp { get => _p["night"].BoolValue; set => _p["night"] = Value.Bool(value); }
         public int LastRunMinutes { get => _p["lastRun"].IntValueOrDefault(20 * 60 + 30); set => _p["lastRun"] = Value.Int(value); }
         public int ResumeMinutes { get => _p["resumeAt"].IntValueOrDefault(6 * 60); set => _p["resumeAt"] = Value.Int(value); }
+        // Optional Waypoint Queue Plus route ids to run when laying up / starting morning service.
+        public string LayupRouteId { get => _p["layupRoute"].StringValue ?? ""; set => _p["layupRoute"] = Value.String(value ?? ""); }
+        public string StartupRouteId { get => _p["startupRoute"].StringValue ?? ""; set => _p["startupRoute"] = Value.String(value ?? ""); }
 
         // Refuel when coal, water or diesel falls below this, in percent.
         public int RefuelBelow { get => _p["refuelBelow"].IntValueOrDefault(35); set => _p["refuelBelow"] = Value.Int(value); }

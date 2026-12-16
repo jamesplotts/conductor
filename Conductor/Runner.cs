@@ -1642,6 +1642,22 @@ namespace Conductor
             plan.OpposeReady = false;
             plan.OpposeClearedAt = "";
             plan.Since = TimeWeather.Now.TotalSeconds;
+
+            if (WaypointQueueGuard.HasPlusApi && !string.IsNullOrEmpty(plan.LayupRouteId))
+            {
+                plan.ParkedUp = true;
+                plan.ParkSpot = "";
+                plan.ParkedAt = "via Waypoint Queue Plus route";
+                plan.Status = "Running layup route in Waypoint Queue Plus";
+                if (WaypointQueueGuard.StartRouteForConductor(loco, plan.LayupRouteId, resumeWhenDone: true))
+                {
+                    Journal.Info($"Conductor: {loco.DisplayName} handed off to Waypoint Queue Plus layup route {plan.LayupRouteId}.");
+                    Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} is running its Waypoint Queue Plus layup route until {ResumeText(plan)}.");
+                    return;
+                }
+                plan.ParkedUp = false;
+            }
+
             Location? spot = Layover.FindSpot(loco, stop, out string where);
             plan.ParkSpot = spot.HasValue ? Graph.LocationToString(spot.Value) : "";
             plan.ParkedAt = where;
@@ -1670,6 +1686,19 @@ namespace Conductor
             plan.LayingUp = false;
             plan.ParkedUp = false;
             plan.ParkSpot = "";
+
+            if (WaypointQueueGuard.HasPlusApi && !string.IsNullOrEmpty(plan.StartupRouteId))
+            {
+                plan.Phase = Phase.AtStation;
+                plan.Status = "Running startup route in Waypoint Queue Plus";
+                if (WaypointQueueGuard.StartRouteForConductor(loco, plan.StartupRouteId, resumeWhenDone: true))
+                {
+                    Journal.Info($"Conductor: {loco.DisplayName} handed off to Waypoint Queue Plus startup route {plan.StartupRouteId}.");
+                    Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} is running its Waypoint Queue Plus startup route to begin the day's service.");
+                    return;
+                }
+            }
+
             Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} is starting the day's service.");
             Station station = route.FirstOrDefault(s => s.Id == plan.Station);
             PassengerStop startStop = station != null ? station.Stop : route[plan.Direction > 0 ? 0 : route.Count - 1].Stop;

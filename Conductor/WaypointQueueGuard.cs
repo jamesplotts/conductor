@@ -27,6 +27,8 @@ namespace Conductor
         private static PropertyInfo _shared;
         private static PropertyInfo _states, _assignments;
         private static MethodInfo _removeState, _removeAssignment;
+        private static Type _plusApi;
+        private static MethodInfo _plusGetQueued, _plusIsYielding, _plusGetSavedRoutes, _plusStartRoute;
         private static readonly FieldInfo HelperLoco = AccessTools.Field(typeof(AutoEngineerOrdersHelper), "_locomotive");
         private static readonly Dictionary<string, float> _toasted = new Dictionary<string, float>();
 
@@ -38,7 +40,58 @@ namespace Conductor
             _assignments = null;
             _removeState = null;
             _removeAssignment = null;
+            _plusApi = null;
+            _plusGetQueued = null;
+            _plusIsYielding = null;
+            _plusGetSavedRoutes = null;
+            _plusStartRoute = null;
             _toasted.Clear();
+        }
+
+        public static bool HasPlusApi
+        {
+            get
+            {
+                if (!_tried)
+                    Setup(Patcher.Harmony);
+                return _plusApi != null;
+            }
+        }
+
+        public static bool IsYieldingToConductor(BaseLocomotive loco)
+        {
+            if (loco == null || !HasPlusApi || _plusIsYielding == null)
+                return false;
+            try { return (bool)_plusIsYielding.Invoke(null, new object[] { loco }); }
+            catch { return false; }
+        }
+
+        public static string[] GetQueuedLocationStrings(BaseLocomotive loco, int maxCount = 2)
+        {
+            if (loco == null || !HasPlusApi || _plusGetQueued == null)
+                return Array.Empty<string>();
+            try { return _plusGetQueued.Invoke(null, new object[] { loco, maxCount }) as string[] ?? Array.Empty<string>(); }
+            catch { return Array.Empty<string>(); }
+        }
+
+        public static List<KeyValuePair<string, string>> GetSavedRoutes()
+        {
+            if (!HasPlusApi || _plusGetSavedRoutes == null)
+                return new List<KeyValuePair<string, string>>();
+            try { return _plusGetSavedRoutes.Invoke(null, null) as List<KeyValuePair<string, string>> ?? new List<KeyValuePair<string, string>>(); }
+            catch { return new List<KeyValuePair<string, string>>(); }
+        }
+
+        public static bool StartRouteForConductor(BaseLocomotive loco, string routeId, bool resumeWhenDone)
+        {
+            if (loco == null || string.IsNullOrEmpty(routeId) || !HasPlusApi || _plusStartRoute == null)
+                return false;
+            try { return (bool)_plusStartRoute.Invoke(null, new object[] { loco, routeId, resumeWhenDone }); }
+            catch (Exception ex)
+            {
+                Journal.Warning($"Conductor: couldn't start Waypoint Queue Plus route for {loco.DisplayName}: {ex.Message}");
+                return false;
+            }
         }
 
         // Waypoint Queue may load after Conductor, so this is done on first Start/tick, not at load.
@@ -102,7 +155,17 @@ namespace Conductor
                 _assignments = AccessTools.Property(manager, "RouteAssignments");
                 _removeState = AccessTools.Method(manager, "RemoveLocoWaypointState", new[] { typeof(string) });
                 _removeAssignment = AccessTools.Method(manager, "RemoveRouteAssignment", new[] { typeof(string) });
-                Journal.Info($"Conductor: Waypoint Queue found; hooked {hooked.Count} methods ({string.Join(", ", hooked)}).");
+
+                _plusApi = AccessTools.TypeByName("WaypointQueue.WaypointQueuePlusApi");
+                if (_plusApi != null)
+                {
+                    _plusGetQueued = AccessTools.Method(_plusApi, "GetQueuedLocationStrings", new[] { typeof(BaseLocomotive), typeof(int) });
+                    _plusIsYielding = AccessTools.Method(_plusApi, "IsYieldingToConductor", new[] { typeof(BaseLocomotive) });
+                    _plusGetSavedRoutes = AccessTools.Method(_plusApi, "GetSavedRoutes");
+                    _plusStartRoute = AccessTools.Method(_plusApi, "StartRouteForConductor", new[] { typeof(BaseLocomotive), typeof(string), typeof(bool) });
+                }
+
+                Journal.Info($"Conductor: Waypoint Queue{(_plusApi != null ? " Plus" : "")} found; hooked {hooked.Count} methods ({string.Join(", ", hooked)}).");
             }
             catch (Exception ex)
             {

@@ -42,6 +42,11 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.20 (2026-12-16)
+- **Waypoint Queue Plus cooperation:**
+  - **Coordinated meets:** When a Waypoint Queue Plus freight is yielding to an oncoming Conductor train, Conductor holds the main instead of also taking a siding; Conductor's meet look-ahead also peeks at a WQP freight's next queued waypoint when it is between moves.
+  - **Custom overnight layup & morning startup routes:** Under **Lay Up Overnight** (when Waypoint Queue Plus is installed with saved routes), you can pick a **Layup Route (WQP)** to run at night and a **Startup Route (WQP)** to run at **Resume At** before Conductor resumes passenger service.
+
 ### 0.2.19 (2026-12-16)
 - **Oppose Train:** pair two passenger trains under **Stations** (outside Timetable Mode) so they stay at opposite ends of the line instead of catching up with each other. Setting it on one train automatically links both. When either reaches an end of the line and finishes unloading, turning, and boarding, it holds there until its partner is also ready at the far end, then both depart together. Self-heals if both trains start at the same end (earlier arrival leaves first) and releases immediately if the partner is stopped, disabled, switched to Timetable Mode, unpaired, or laid up for the night.
 

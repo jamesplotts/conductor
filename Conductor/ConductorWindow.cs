@@ -462,6 +462,39 @@ namespace Conductor
                 var p = new Plan(loco);
                 p.ResumeMinutes = m;
             }));
+            if (WaypointQueueGuard.HasPlusApi)
+            {
+                List<KeyValuePair<string, string>> saved = WaypointQueueGuard.GetSavedRoutes();
+                if (saved.Count > 0)
+                {
+                    var ids = new List<string> { "" };
+                    var labels = new List<string> { "Automatic (repair track / siding)" };
+                    foreach (var kv in saved)
+                    {
+                        ids.Add(kv.Key);
+                        labels.Add(kv.Value);
+                    }
+                    int layupIdx = ids.IndexOf(plan.LayupRouteId);
+                    if (layupIdx < 0) layupIdx = 0;
+                    section.AddField("Layup Route (WQP)", section.AddDropdown(labels, layupIdx, idx =>
+                    {
+                        if (!canWrite) return;
+                        var p = new Plan(loco);
+                        p.LayupRouteId = ids[idx];
+                    }));
+
+                    var startLabels = new List<string>(labels);
+                    startLabels[0] = "Automatic (return to station)";
+                    int startIdx = ids.IndexOf(plan.StartupRouteId);
+                    if (startIdx < 0) startIdx = 0;
+                    section.AddField("Startup Route (WQP)", section.AddDropdown(startLabels, startIdx, idx =>
+                    {
+                        if (!canWrite) return;
+                        var p = new Plan(loco);
+                        p.StartupRouteId = ids[idx];
+                    }));
+                }
+            }
             section.AddLabel("<size=85%>Reaching an end of the line at or after the last run's start time, the train lets everyone off, takes nobody on, and parks: on a nearby repair track that gets the most cars onto it (the shop works on them overnight), else in a siding nearby, else at the station. At the resume time it comes back to the station and starts the day's service.</size>");
         }
 

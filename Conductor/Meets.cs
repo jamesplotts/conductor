@@ -79,6 +79,9 @@ namespace Conductor
                 bool theyRun = theirPlan.Running && theirPlan.Enabled;
                 if (theyRun && theirPlan.Phase == Phase.Meeting)
                     continue;
+                // A Waypoint Queue Plus freight already yielding for us takes the siding; we hold the main.
+                if (WaypointQueueGuard.IsYieldingToConductor(other))
+                    continue;
                 // Two Conductor trains: the one whose id sorts first looks for the siding ahead.
                 bool deferring = theyRun && theirPlan.MeetTrains && theirPlan.Phase == Phase.ToStation && string.CompareOrdinal(loco.id, other.id) > 0;
                 List<Leg> path = PathOf(other, theirs);
@@ -358,7 +361,38 @@ namespace Conductor
         {
             var ae = new AutoEngineerOrdersHelper(loco, new AutoEngineerPersistence(loco.KeyValueObject));
             if (ae.Mode == AutoEngineerMode.Waypoint)
-                return ae.Orders.Waypoint.HasValue ? RouteOf(loco, LookAhead, true) : null;
+            {
+                if (ae.Orders.Waypoint.HasValue)
+                    return RouteOf(loco, LookAhead, true);
+                // Waypoint Queue Plus look-ahead: if between queued waypoints, peek at the next queued target.
+                string[] queued = WaypointQueueGuard.GetQueuedLocationStrings(loco, 1);
+                if (queued.Length > 0)
+                {
+                    try
+                    {
+                        Location nextLoc = Graph.Shared.ResolveLocationString(queued[0]);
+                        List<RouteSearch.Step> steps = Graph.Shared.Current.FindRoute(loco.LocationF, nextLoc, HeuristicCosts.AutoEngineer, false, 0f, 0f, 1500);
+                        if (steps != null && steps.Count >= 2)
+                        {
+                            var qLegs = new List<Leg>();
+                            float qAt = 0f;
+                            for (int i = 1; i < steps.Count && qAt < LookAhead; i++)
+                            {
+                                if (steps[i].LeadingEnd != steps[i - 1].LeadingEnd && qAt > 2f)
+                                    break;
+                                TrackSegment seg = steps[i].Location.segment;
+                                if (seg == null) continue;
+                                qLegs.Add(new Leg { Segment = seg, Exit = steps[i].Node, At = qAt });
+                                qAt += seg.GetLength();
+                            }
+                            if (qLegs.Count > 0)
+                                return qLegs;
+                        }
+                    }
+                    catch { }
+                }
+                return null;
+            }
             float v = loco.velocity;
             if (Mathf.Abs(v) < 0.5f)
             {
