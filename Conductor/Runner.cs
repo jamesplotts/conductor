@@ -147,6 +147,8 @@ namespace Conductor
             plan.Tries = 0;
             plan.Loader = "";
             plan.TurnBeforeBoard = false;
+            plan.OpposeReady = false;
+            plan.OpposeClearedAt = "";
             WaypointQueueGuard.Setup(Patcher.Harmony);
             WaypointQueueGuard.Release(loco, plan);
             if (AtStation(loco, route[nearest].Stop))
@@ -209,6 +211,8 @@ namespace Conductor
             plan.Tries = 0;
             plan.Loader = "";
             plan.TurnBeforeBoard = false;
+            plan.OpposeReady = false;
+            plan.OpposeClearedAt = "";
             WaypointQueueGuard.Setup(Patcher.Harmony);
             WaypointQueueGuard.Release(loco, plan);
             Timetables.SyncSymbol(loco, train.Name);
@@ -227,6 +231,8 @@ namespace Conductor
             var plan = new Plan(loco);
             plan.TurnHold = false;
             plan.TurnBeforeBoard = false;
+            plan.OpposeReady = false;
+            plan.OpposeClearedAt = "";
             if (plan.Phase == Phase.Fueling)
             {
                 CarLoadTargetLoader loader = Fuel.Find(plan.Loader);
@@ -247,6 +253,8 @@ namespace Conductor
         private void Hold(BaseLocomotive loco, Plan plan)
         {
             plan.Held = true;
+            plan.OpposeReady = false;
+            plan.OpposeClearedAt = "";
             if (plan.Phase == Phase.Fueling)
             {
                 CarLoadTargetLoader loader = Fuel.Find(plan.Loader);
@@ -508,6 +516,8 @@ namespace Conductor
                     return;
                 case Phase.AtStation:
                     plan.Direction = -plan.Direction;
+                    plan.OpposeReady = false;
+                    plan.OpposeClearedAt = "";
                     if (plan.TurnBeforeBoard)
                     {
                         plan.TurnBeforeBoard = false;
@@ -550,6 +560,8 @@ namespace Conductor
             plan.MeetWaiting = false;
             plan.Loader = "";
             plan.TurnBeforeBoard = false;
+            plan.OpposeReady = false;
+            plan.OpposeClearedAt = "";
             Journal.Info($"Conductor: {loco.DisplayName} Turn Back: heading back to {target.DisplayName}, then on toward {End(route, plan.Direction)}.");
             Head(loco, plan, target);
         }
@@ -721,6 +733,8 @@ namespace Conductor
             plan.TurnBeforeBoard = false;
             plan.Turned = returnedFromTurn;
             plan.Parked = false;
+            plan.OpposeReady = false;
+            plan.OpposeClearedAt = "";
             if (plan.Timetable)
             {
                 ArriveTimetable(loco, plan, stop, returnedFromTurn);
@@ -931,11 +945,174 @@ namespace Conductor
                 StartLayover(loco, plan, stop);
                 return;
             }
+            if (!plan.Timetable && (at == 0 || at == route.Count - 1) && WaitForOpposing(loco, plan, route, stop))
+                return;
             Journal.Info($"Conductor: {loco.DisplayName} leaving {stop.DisplayName} after {waited / 60:0.#} min: {seated} of {seats} seats taken ({pct}%), boarding for {string.Join(", ", ahead)}; {waiting} still waiting for them, coaches {(full ? "full" : "not full")}"
                 + (hold > 0 ? $"; holding for {hold}%{(pct < hold && !full ? $", gave up after {plan.HoldMaxMinutes} min" : "")}" : "") + ".");
             if (full && waiting > 0)
                 Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} is full ({seated} of {seats} seats) leaving {stop.DisplayName}; {waiting.Pluralize("passenger")} left waiting. Another coach would carry them.");
             Leave(loco, plan, route);
+        }
+
+        public static BaseLocomotive FindLocomotive(string id)
+        {
+            if (string.IsNullOrEmpty(id) || TrainController.Shared == null)
+                return null;
+            return TrainController.Shared.Cars.OfType<BaseLocomotive>().FirstOrDefault(l => !l.IsInBardo && l.id == id);
+        }
+
+        // Pairs (or unpairs) two locomotives to oppose each other symmetrically, unlinking any previous
+        // partners so there are never stale one-way or three-way links.
+        public static void SetOppose(BaseLocomotive loco, string targetId)
+        {
+            if (loco == null)
+                return;
+            var plan = new Plan(loco);
+            string oldId = plan.OpposeId;
+            targetId = targetId ?? "";
+            if (targetId == loco.id)
+                targetId = "";
+            if (oldId == targetId)
+                return;
+            if (!string.IsNullOrEmpty(oldId))
+            {
+                BaseLocomotive oldOther = FindLocomotive(oldId);
+                if (oldOther != null)
+                {
+                    var oldPlan = new Plan(oldOther);
+                    if (oldPlan.AuthorizedToWrite && oldPlan.OpposeId == loco.id)
+                    {
+                        oldPlan.OpposeId = "";
+                        oldPlan.OpposeReady = false;
+                        oldPlan.OpposeClearedAt = "";
+                    }
+                }
+            }
+            plan.OpposeReady = false;
+            plan.OpposeClearedAt = "";
+            if (string.IsNullOrEmpty(targetId))
+            {
+                plan.OpposeId = "";
+                return;
+            }
+            BaseLocomotive target = FindLocomotive(targetId);
+            if (target == null)
+            {
+                plan.OpposeId = "";
+                return;
+            }
+            var targetPlan = new Plan(target);
+            string prevId = targetPlan.OpposeId;
+            if (!string.IsNullOrEmpty(prevId) && prevId != loco.id)
+            {
+                BaseLocomotive prev = FindLocomotive(prevId);
+                if (prev != null)
+                {
+                    var prevPlan = new Plan(prev);
+                    if (prevPlan.AuthorizedToWrite && prevPlan.OpposeId == target.id)
+                    {
+                        prevPlan.OpposeId = "";
+                        prevPlan.OpposeReady = false;
+                        prevPlan.OpposeClearedAt = "";
+                    }
+                }
+            }
+            plan.OpposeId = target.id;
+            if (targetPlan.AuthorizedToWrite)
+            {
+                targetPlan.OpposeId = loco.id;
+                targetPlan.OpposeReady = false;
+                targetPlan.OpposeClearedAt = "";
+            }
+        }
+
+        // If this train is paired to oppose another Conductor train, hold at an end of the line until
+        // the partner is also ready at the far end (releasing both together without a tick-order race).
+        // Returns true while holding at the station, false when free to leave.
+        private static bool WaitForOpposing(BaseLocomotive loco, Plan plan, List<Station> route, PassengerStop stop)
+        {
+            if (string.IsNullOrEmpty(plan.OpposeId))
+            {
+                plan.OpposeReady = false;
+                plan.OpposeClearedAt = "";
+                return false;
+            }
+            if (plan.OpposeClearedAt == stop.identifier)
+            {
+                plan.OpposeClearedAt = "";
+                plan.OpposeReady = false;
+                return false;
+            }
+            BaseLocomotive other = FindLocomotive(plan.OpposeId);
+            if (other == null || other == loco)
+            {
+                if (plan.OpposeReady)
+                    Journal.Info($"Conductor: {loco.DisplayName} no longer waiting (opposing locomotive not found); leaving {stop.DisplayName}.");
+                plan.OpposeReady = false;
+                plan.OpposeClearedAt = "";
+                return false;
+            }
+            var otherPlan = new Plan(other);
+            if (otherPlan.OpposeId != loco.id || !otherPlan.Running || !otherPlan.Enabled || otherPlan.Timetable
+                || otherPlan.Phase == Phase.Layover || otherPlan.LayingUp)
+            {
+                if (plan.OpposeReady)
+                    Journal.Info($"Conductor: {loco.DisplayName} no longer waiting for {other.DisplayName} (not running in opposition); leaving {stop.DisplayName}.");
+                plan.OpposeReady = false;
+                plan.OpposeClearedAt = "";
+                return false;
+            }
+
+            List<Station> otherRoute = Route(otherPlan);
+            bool otherReady = otherPlan.OpposeReady && otherPlan.Phase == Phase.AtStation && !string.IsNullOrEmpty(otherPlan.Station);
+            if (otherReady)
+            {
+                bool oppositeEnd = otherPlan.Direction != plan.Direction && otherPlan.Station != stop.identifier;
+                if (oppositeEnd)
+                {
+                    otherPlan.OpposeClearedAt = otherPlan.Station;
+                    otherPlan.OpposeReady = false;
+                    plan.OpposeReady = false;
+                    plan.OpposeClearedAt = "";
+                    Journal.Info($"Conductor: {loco.DisplayName} at {stop.DisplayName} and opposing train {other.DisplayName} at {Name(otherRoute, otherPlan.Station)} are both ready; departing.");
+                    return false;
+                }
+                // Both trains wound up ready at the same end: release the earlier-arrived one first so
+                // they separate into opposite ends automatically instead of deadlocking.
+                bool weGoFirst = plan.Since < otherPlan.Since
+                    || (Math.Abs(plan.Since - otherPlan.Since) < 0.01 && string.CompareOrdinal(loco.id, other.id) < 0);
+                if (weGoFirst)
+                {
+                    plan.OpposeReady = false;
+                    plan.OpposeClearedAt = "";
+                    Journal.Info($"Conductor: {loco.DisplayName} and opposing train {other.DisplayName} are both ready at the same end; {loco.DisplayName} leaves {stop.DisplayName} first.");
+                    return false;
+                }
+                otherPlan.OpposeClearedAt = otherPlan.Station;
+                otherPlan.OpposeReady = false;
+            }
+
+            string farEnd = FarEndName(otherRoute, stop.identifier, plan.Direction);
+            if (!plan.OpposeReady)
+            {
+                plan.OpposeReady = true;
+                Journal.Info($"Conductor: {loco.DisplayName} ready at {stop.DisplayName}; waiting for opposing train {other.DisplayName} to reach {farEnd}.");
+            }
+            plan.Status = $"At {stop.DisplayName}: waiting for {other.DisplayName} to reach {farEnd}";
+            return true;
+        }
+
+        private static string FarEndName(List<Station> otherRoute, string ourStopId, int ourDir)
+        {
+            if (otherRoute != null && otherRoute.Count >= 2)
+            {
+                if (otherRoute[0].Id == ourStopId)
+                    return otherRoute[otherRoute.Count - 1].Name;
+                if (otherRoute[otherRoute.Count - 1].Id == ourStopId)
+                    return otherRoute[0].Name;
+                return ourDir > 0 ? otherRoute[otherRoute.Count - 1].Name : otherRoute[0].Name;
+            }
+            return "the far end";
         }
 
         // After unloading at an end station, turn empty before pulling back in to board.
@@ -987,6 +1164,8 @@ namespace Conductor
         // Done at a station: refuel first if the engine is low, then on to the next station.
         private void Leave(BaseLocomotive loco, Plan plan, List<Station> route)
         {
+            plan.OpposeReady = false;
+            plan.OpposeClearedAt = "";
             PassengerStop next = Next(plan, route, plan.Station);
             int at = route.FindIndex(s => s.Id == plan.Station);
             bool atEnd = at == 0 || at == route.Count - 1;
@@ -1460,6 +1639,8 @@ namespace Conductor
         {
             plan.Phase = Phase.Layover;
             plan.ParkedUp = false;
+            plan.OpposeReady = false;
+            plan.OpposeClearedAt = "";
             plan.Since = TimeWeather.Now.TotalSeconds;
             Location? spot = Layover.FindSpot(loco, stop, out string where);
             plan.ParkSpot = spot.HasValue ? Graph.LocationToString(spot.Value) : "";

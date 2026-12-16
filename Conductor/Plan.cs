@@ -77,6 +77,12 @@ namespace Conductor
         // Look ahead for trains coming the other way and wait for them in a passing siding.
         public bool MeetTrains { get => _p["meets"].BoolValueOrDefault(true); set => _p["meets"] = Value.Bool(value); }
 
+        // Opposing train (another locomotive's Car.id, empty for none): paired trains wait at an end
+        // of the line until the partner is also ready at the far end before leaving.
+        public string OpposeId { get => _p["oppose"].StringValue ?? ""; set => _p["oppose"] = Value.String(value ?? ""); }
+        public bool OpposeReady { get => _p["opposeReady"].BoolValue; set => _p["opposeReady"] = Value.Bool(value); }
+        public string OpposeClearedAt { get => _p["opposeCleared"].StringValue ?? ""; set => _p["opposeCleared"] = Value.String(value ?? ""); }
+
         // Turn the train on a wye at the ends of the line, so the engine leads.
         public bool TurnOnWyes { get => _p["wyes"].BoolValueOrDefault(true); set => _p["wyes"] = Value.Bool(value); }
 

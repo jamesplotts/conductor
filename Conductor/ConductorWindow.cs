@@ -155,6 +155,7 @@ namespace Conductor
             builder.RebuildOnPropertyChange(new Helpers.KeyValueProperties(loco.KeyValueObject, "conductor"), "running");
             builder.RebuildOnPropertyChange(new Helpers.KeyValueProperties(loco.KeyValueObject, "conductor"), "enabled");
             builder.RebuildOnPropertyChange(new Helpers.KeyValueProperties(loco.KeyValueObject, "conductor"), "tt");
+            builder.RebuildOnPropertyChange(new Helpers.KeyValueProperties(loco.KeyValueObject, "conductor"), "oppose");
         }
 
         private static void Stations(UIPanelBuilder section, BaseLocomotive loco, bool canWrite)
@@ -177,6 +178,8 @@ namespace Conductor
                 p.MeetTrains = on;
             }, canWrite);
             bool timetable = new Plan(loco).Timetable;
+            if (!timetable)
+                OpposePicker(section, loco, canWrite);
             if (timetable)
                 section.AddLabel("<size=85%>Timetable Mode is on: the stations come from the timetable trains, so the ticks below aren't used.</size>");
             HashSet<string> picked = new Plan(loco).Stops;
@@ -273,6 +276,43 @@ namespace Conductor
                     var p = new Plan(loco);
                     p.HoldMaxMinutes = m;
                 }));
+        }
+
+        private static void OpposePicker(UIPanelBuilder section, BaseLocomotive loco, bool canWrite)
+        {
+            var options = new List<(string id, string label)> { ("", "None") };
+            TrainController trains = TrainController.Shared;
+            if (trains != null)
+            {
+                List<BaseLocomotive> others = trains.Cars.OfType<BaseLocomotive>()
+                    .Where(l => l != loco && !l.IsInBardo)
+                    .OrderByDescending(l => new Plan(l).Enabled || l.EnumerateCoupled().Any(c => c.IsPassengerCar()))
+                    .ThenBy(l => l.DisplayName)
+                    .ToList();
+                foreach (BaseLocomotive other in others)
+                {
+                    string partnerId = new Plan(other).OpposeId;
+                    string label = other.DisplayName;
+                    if (!string.IsNullOrEmpty(partnerId) && partnerId != loco.id)
+                    {
+                        BaseLocomotive partner = Runner.FindLocomotive(partnerId);
+                        if (partner != null)
+                            label += $" (opposing {partner.DisplayName})";
+                    }
+                    options.Add((other.id, label));
+                }
+            }
+            string cur = new Plan(loco).OpposeId;
+            int selected = options.FindIndex(o => o.id == cur);
+            if (selected < 0)
+                selected = 0;
+            section.AddField("Oppose Train", section.AddDropdownIntPicker(
+                Enumerable.Range(0, options.Count).ToList(), selected, idx => options[idx].label, canWrite, idx =>
+                {
+                    Runner.SetOppose(loco, idx <= 0 ? "" : options[idx].id);
+                    section.Rebuild();
+                }));
+            section.AddLabel("<size=85%>Pair with another train so each waits at an end of the line until the other reaches the far end before leaving. Setting it on one train links both.</size>");
         }
 
         private static void TimetableSection(UIPanelBuilder section, UIPanelBuilder window, BaseLocomotive loco, bool canWrite, bool running)
