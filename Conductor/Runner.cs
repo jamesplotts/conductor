@@ -441,14 +441,16 @@ namespace Conductor
                         Head(loco, plan, StationStop(plan) ?? NextFromHere(loco, plan, route));
                     break;
                 case Phase.Meeting:
-                    if (!plan.MeetWaiting && plan.MeetSpot.Length > 0)
+                    if (!plan.MeetWaiting && plan.MeetSpot.Length > 0 && !loco.IsStopped(2f))
                     {
                         Order(loco, plan, new OrderWaypoint(plan.MeetSpot, null), plan.SpeedMph);
                     }
                     else
                     {
-                        if (!string.IsNullOrEmpty(plan.MeetWith) && _instance != null)
+                        if (plan.MeetWaiting && !string.IsNullOrEmpty(plan.MeetWith) && _instance != null)
                             _instance._meetSkip[loco.id] = (plan.MeetWith, TimeWeather.Now.TotalSeconds + MeetSkip);
+                        else
+                            _instance?._lookedAhead.Remove(loco.id);
                         plan.MeetWith = "";
                         plan.MeetSiding = "";
                         plan.MeetSpot = "";

@@ -42,6 +42,12 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.21 (2026-12-18)
+- **Pulls out of head-on deadlocks:** when two Conductor trains meet head on and both stop with no passing siding between them that fits, the search for a siding behind used to come up empty — each train's readable way on is truncated at the other, so neither looks like it runs through the siding behind — and both just froze. It's now retried without that requirement: the train the tie-break picks (the one with the shorter reverse, or the lower id when equidistant) backs into the nearest passing siding behind and waits on the siding track, and the other train proceeds. Both trains work it out the same way, so only one backs up.
+- **Sees a Conductor train held in a meet by a third train:** a Conductor train already in a meet is only skipped when it's meeting *us*; one holding the main for a third train (a freight, say) is now treated as what it is — something in the way — and a siding is taken around it instead of heading straight into it.
+- **Moves over only when it's safe:** a train standing on the oncoming train's track pulls over to the other track of the loop only when that track is clear of cars, the oncoming train isn't already in the loop, and there's time to pull out past the switch and reverse in before it gets there; otherwise the log says why not.
+- **Waits in sidings that are actually free:** a siding another train's cars are standing in is no longer chosen, and a train already standing in a passing siding now counts the whole loop as the meet's siding.
+
 ### 0.2.20 (2026-12-16)
 - **Waypoint Queue Plus cooperation:**
   - **Coordinated meets:** When a Waypoint Queue Plus freight is yielding to an oncoming Conductor train, Conductor holds the main instead of also taking a siding; Conductor's meet look-ahead also peeks at a WQP freight's next queued waypoint when it is between moves.

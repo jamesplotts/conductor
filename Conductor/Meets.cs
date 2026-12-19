@@ -74,10 +74,12 @@ namespace Conductor
                     continue;
                 List<Car> theirs = other.EnumerateCoupled().ToList();
                 seen.UnionWith(theirs);
-                // A Conductor train only goes in the siding when the other one isn't already.
+                // A Conductor train only goes in the siding when the other one isn't already meeting us.
+                // If it's in a meet with a third train (e.g. holding the main for a freight), we still
+                // must see it and take a siding around it instead of heading straight into it.
                 var theirPlan = new Plan(other);
                 bool theyRun = theirPlan.Running && theirPlan.Enabled;
-                if (theyRun && theirPlan.Phase == Phase.Meeting)
+                if (theyRun && theirPlan.Phase == Phase.Meeting && theirPlan.MeetWith == loco.id)
                     continue;
                 // A Waypoint Queue Plus freight already yielding for us takes the siding; we hold the main.
                 if (WaypointQueueGuard.IsYieldingToConductor(other))
@@ -85,6 +87,8 @@ namespace Conductor
                 // Two Conductor trains: the one whose id sorts first looks for the siding ahead.
                 bool deferring = theyRun && theirPlan.MeetTrains && theirPlan.Phase == Phase.ToStation && string.CompareOrdinal(loco.id, other.id) > 0;
                 List<Leg> path = PathOf(other, theirs);
+                if (path == null && theyRun && theirPlan.Phase == Phase.Meeting)
+                    path = OccupiedPath(ours, theirs);
                 if (path == null || !Opposing(ours, path))
                     continue;
                 // Far off (switching up a branch, say): not coming yet. Look again as it gets closer.
@@ -100,11 +104,11 @@ namespace Conductor
                     List<Leg> theirRoute = RouteOf(other, LookAhead);
                     List<Leg> ourPath = PathOf(loco, train);
                     if (theirRoute == null || ourPath == null
-                        || Choose(graph, other, theirs, theirRoute, loco, ourPath, theirPlan.SpeedMph, out _) != null)
+                        || Choose(graph, other, theirs, theirRoute, loco, train, ourPath, theirPlan.SpeedMph, out _) != null)
                         return null;
                     return BackInto(graph, loco, train, ours, other, theirs, path, theyRun, out why);
                 }
-                Meet ahead = Choose(graph, loco, train, ours, other, path, mph, out why);
+                Meet ahead = Choose(graph, loco, train, ours, other, theirs, path, mph, out why);
                 if (ahead != null)
                     return ahead;
                 return BackInto(graph, loco, train, ours, other, theirs, path, theyRun, out why);
@@ -127,10 +131,11 @@ namespace Conductor
 
         // Where to wait: the farthest passing siding on this train's route that it can be into before
         // the other train gets there, and that the other train's route goes through.
-        private static Meet Choose(Graph graph, BaseLocomotive loco, List<Car> train, List<Leg> ours, BaseLocomotive other, List<Leg> theirs, float mph, out string why)
+        private static Meet Choose(Graph graph, BaseLocomotive loco, List<Car> train, List<Leg> ours, BaseLocomotive other, List<Car> theirCars, List<Leg> theirs, float mph, out string why)
         {
             why = null;
             float length = AutoEngineerPlanner.CalculateTotalLength(train);
+            var mine = new HashSet<Car>(train);
             var theirSegments = new Dictionary<TrackSegment, float>();
             foreach (Leg leg in theirs)
             {
@@ -149,22 +154,34 @@ namespace Conductor
                     var standing = new HashSet<TrackSegment>(train.SelectMany(c => new[] { c.LocationF.segment, c.LocationR.segment }));
                     bool theyGoRound = here.Around.Any(a => theirSegments.ContainsKey(a.segment));
                     bool theyHitUs = standing.Any(theirSegments.ContainsKey);
-                    var siding = new HashSet<TrackSegment>(standing);
+                    var siding = new HashSet<TrackSegment>(here.Track);
+                    siding.UnionWith(standing);
                     siding.UnionWith(here.Around.Select(a => a.segment));
                     if (theyGoRound && !theyHitUs)
                         return new Meet { Other = other, Spot = null, Siding = siding, Where = Near(here.Center), OnSiding = true };
                     // They're coming onto the track this train stands on (at a station with a track
-                    // behind it, say) and not the other one: move over to the other track and wait there.
+                    // behind it, say) and not the other one: move over to the other track only when
+                    // the other track is clear and the oncoming train is still far enough from the loop
+                    // that we can pull out past the switch and reverse in before they reach the switch.
                     float room = here.AroundRoom(graph);
-                    if (theyHitUs && !theyGoRound && room >= length)
-                    {
-                        float clearX = Wyes.ClearanceAt(graph, here.X);
-                        Location spot = Wyes.AlongBack(here.Around, clearX + (room - length) * 0.5f);
-                        string detail = $"standing on their track; moving over to the other track of the loop between {here.X.id} and {here.Y.id} ({here.AroundLength:0} m, room {room:0} m, train {length:0} m), stop at {Graph.LocationToString(spot)}";
-                        return new Meet { Other = other, Spot = spot, Siding = siding, Where = Near(here.Center), OnSiding = true, Detail = detail };
-                    }
                     if (theyHitUs && !theyGoRound)
-                        Journal.Info($"Conductor: {loco.DisplayName} stands on {other.DisplayName}'s track in the loop between {here.X.id} and {here.Y.id}, but the other track holds {room:0} m and the train is {length:0} m.");
+                    {
+                        bool theyInLoop = theirCars != null && theirCars.Any(c => siding.Contains(c.LocationF.segment) || siding.Contains(c.LocationR.segment));
+                        float theirsAt = siding.Where(theirSegments.ContainsKey).Select(s => theirSegments[s]).DefaultIfEmpty(0f).Min();
+                        float moveOverTime = (here.TrackLength * 0.5f + length * 2f) / 5f + Margin;
+                        bool aroundClear = !OccupiedTrack(here.Around.Select(a => a.segment), mine);
+                        if (room >= length && !theyInLoop && aroundClear && theirsAt / theirSpeed > moveOverTime)
+                        {
+                            float clearX = Wyes.ClearanceAt(graph, here.X);
+                            Location spot = Wyes.AlongBack(here.Around, clearX + (room - length) * 0.5f);
+                            string detail = $"standing on their track; moving over to the other track of the loop between {here.X.id} and {here.Y.id} ({here.AroundLength:0} m, room {room:0} m, train {length:0} m), stop at {Graph.LocationToString(spot)}";
+                            return new Meet { Other = other, Spot = spot, Siding = siding, Where = Near(here.Center), OnSiding = true, Detail = detail };
+                        }
+                        if (room < length)
+                            Journal.Info($"Conductor: {loco.DisplayName} stands on {other.DisplayName}'s track in the loop between {here.X.id} and {here.Y.id}, but the other track holds {room:0} m and the train is {length:0} m.");
+                        else if (theyInLoop || theirsAt / theirSpeed <= moveOverTime)
+                            Journal.Info($"Conductor: {loco.DisplayName} stands on {other.DisplayName}'s track in the loop between {here.X.id} and {here.Y.id}, but {other.DisplayName} is too close ({theirsAt:0} m) to pull out and switch tracks safely.");
+                    }
                 }
             }
 
@@ -175,8 +192,10 @@ namespace Conductor
                 bool theyTakeOther = p.Around.Any(a => theirSegments.ContainsKey(a.segment));
                 if (theyTakeOurs == theyTakeOther)
                     continue;
-                // Wait on whichever track they don't take.
+                // Wait on whichever track they don't take (provided no third train or cars occupy it).
                 bool waitOnOther = theyTakeOurs;
+                if (OccupiedTrack(waitOnOther ? p.Around.Select(a => a.segment) : p.Track, mine))
+                    continue;
                 float trackLen = waitOnOther ? p.AroundLength : p.TrackLength;
                 float clearX = Wyes.ClearanceAt(graph, p.X);
                 float clearY = Wyes.ClearanceAt(graph, p.Y);
@@ -212,12 +231,23 @@ namespace Conductor
         {
             why = null;
             Meet mine = Behind(graph, loco, train, ours, other, theirPath, out float myDist);
+            bool relaxed = false;
+            if (mine == null)
+            {
+                // Head-on deadlock: stopped facing the other train, its way on is truncated at
+                // our position, so it runs through no siding behind it. Off the main is the
+                // point: retry relaxed and let the nearer (or lower-id) train back into one.
+                mine = Behind(graph, loco, train, ours, other, theirPath, out myDist, relaxed: true);
+                relaxed = mine != null;
+            }
             if (theyRun)
             {
                 List<Leg> theirRoute = RouteOf(other, LookAhead);
                 List<Leg> ourPath = PathOf(loco, train);
                 float theirDist = float.MaxValue;
                 Meet theirs2 = theirRoute == null || ourPath == null ? null : Behind(graph, other, theirs, theirRoute, loco, ourPath, out theirDist);
+                if (theirs2 == null && relaxed && theirRoute != null && ourPath != null)
+                    theirs2 = Behind(graph, other, theirs, theirRoute, loco, ourPath, out theirDist, relaxed: true);
                 if (theirs2 != null && (mine == null || theirDist < myDist || (Mathf.Approximately(theirDist, myDist) && string.CompareOrdinal(other.id, loco.id) < 0)))
                 {
                     why = $"there's no passing siding between them that fits the train, and {other.DisplayName} is nearer one behind it ({theirs2.Where}), so it backs up";
@@ -236,7 +266,7 @@ namespace Conductor
 
         // The nearest passing siding behind the train that it fits in, with the other train's way
         // through it on one track: where to stop on the other track, and how far back it is.
-        private static Meet Behind(Graph graph, BaseLocomotive loco, List<Car> train, List<Leg> ours, BaseLocomotive other, List<Leg> theirs, out float distance)
+        private static Meet Behind(Graph graph, BaseLocomotive loco, List<Car> train, List<Leg> ours, BaseLocomotive other, List<Leg> theirs, out float distance, bool relaxed = false)
         {
             distance = float.MaxValue;
             if (ours == null || ours.Count == 0 || theirs == null)
@@ -254,15 +284,25 @@ namespace Conductor
             TrackNode toward = Vector3.Dot(seg.a.Position - graph.GetPosition(rear), back) >= Vector3.Dot(seg.b.Position - graph.GetPosition(rear), back) ? seg.a : seg.b;
             List<Leg> behind = Follow(graph, seg, toward, 4000f);
             float length = AutoEngineerPlanner.CalculateTotalLength(train);
+            var mine = new HashSet<Car>(train);
             var theirSegments = new HashSet<TrackSegment>(theirs.Select(l => l.Segment));
             foreach (Passing p in PassingSidings(graph, behind))
             {
                 bool theyTakeTrack = p.Track.Any(theirSegments.Contains);
                 bool theyTakeAround = p.Around.Any(a => theirSegments.Contains(a.segment));
                 // Their way on has to come through here, on one track; wait on the other.
-                if (theyTakeTrack == theyTakeAround)
+                // Relaxed (head-on deadlock): the other train is stopped right in front of us
+                // with its way on truncated at our position, so it runs through neither track.
+                // Let the train back into the siding behind anyway — off the main is the point.
+                // Still skip when it's genuinely ambiguous (their way on both tracks).
+                if (theyTakeTrack && theyTakeAround || !relaxed && theyTakeTrack == theyTakeAround)
                     continue;
-                bool onAround = theyTakeTrack;
+                // Normally wait on whichever track their way on does NOT use. In the relaxed
+                // case their (truncated) way on uses neither; our own reverse path runs along
+                // the main line (Track), so the siding to wait in is Around.
+                bool onAround = relaxed && !theyTakeTrack && !theyTakeAround || theyTakeTrack;
+                if (OccupiedTrack(onAround ? p.Around.Select(a => a.segment) : p.Track, mine))
+                    continue;
                 float trackLen = onAround ? p.AroundLength : p.TrackLength;
                 float clearX = Wyes.ClearanceAt(graph, p.X), clearY = Wyes.ClearanceAt(graph, p.Y);
                 float spare = trackLen - clearX - clearY - length;
@@ -341,6 +381,33 @@ namespace Conductor
                     break;
                 }
             }
+        }
+
+        // Segments of our route currently occupied by another train stopped in a meet with a third
+        // train, returned as opposing legs so we route around it onto a free siding track.
+        private static List<Leg> OccupiedPath(List<Leg> ours, List<Car> theirs)
+        {
+            var occupied = new HashSet<TrackSegment>();
+            foreach (Car c in theirs)
+            {
+                if (c.LocationF.segment != null) occupied.Add(c.LocationF.segment);
+                if (c.LocationR.segment != null) occupied.Add(c.LocationR.segment);
+            }
+            var legs = new List<Leg>();
+            foreach (Leg leg in ours)
+            {
+                if (leg.Segment != null && leg.Exit != null && occupied.Contains(leg.Segment))
+                    legs.Add(new Leg { Segment = leg.Segment, Exit = leg.Segment.GetOtherNode(leg.Exit), At = 0f });
+            }
+            return legs.Count > 0 ? legs : null;
+        }
+
+        // Whether any car outside this train stands on any of these track segments.
+        private static bool OccupiedTrack(IEnumerable<TrackSegment> segments, HashSet<Car> mine)
+        {
+            var segs = new HashSet<TrackSegment>(segments);
+            return TrainController.Shared.Cars.Any(c => !mine.Contains(c) && !c.IsInBardo
+                && (segs.Contains(c.LocationF.segment) || segs.Contains(c.LocationR.segment)));
         }
 
         // Whether two ways on cross some of the same track in opposite directions.
