@@ -1,5 +1,7 @@
 # Conductor
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 **Download:** [railroadermods.com/mod/conductor](https://railroadermods.com/mod/conductor) (virus-scanned releases), or install and keep it updated with the [Switchyard mod manager](https://github.com/jamesplotts/switchyard).
 
 A Railroader mod for the 0.6 built-in mod loader. Download it from the [Releases](https://github.com/jamesplotts/conductor/releases) page.
@@ -175,4 +177,4 @@ Copy `Paths.user.example` to `Paths.user` and set `GameDir` (and `ModDevDir` for
 - `dotnet build Conductor/Conductor.csproj` builds and copies the mod into `Documents/Railroader/ModDev/Conductor`.
 - `dotnet build Conductor/Conductor.csproj -c Release` writes `bin/Conductor_<version>.zip`.
 
-MIT licensed. Includes Harmony by Andreas Pardeike (MIT). The fuel-stop lining up, and the uncoupling, air and coupling steps of a run-around, follow the approach of Waypoint Queue by PrinceOfPluto (MIT).
+Licensed under [MIT + NO CLAUDE (MITNC-1.0)](LICENSE). Includes Harmony by Andreas Pardeike (MIT). The fuel-stop lining up, and the uncoupling, air and coupling steps of a run-around, follow the approach of Waypoint Queue by PrinceOfPluto (MIT).
