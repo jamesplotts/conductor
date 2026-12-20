@@ -42,6 +42,10 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.23 (2026-12-20)
+- **Two-stage switchback into stations from converging sidings:** fixed trains getting hung up when approaching a station from a parallel/converging siding that rejoins the main past the depot (such as Ela Gold Mine converging beside Ela's platform): Railroader's Auto Engineer checks waypoint arrival by 3D distance (< 1 m) without checking the track segment, so it falsely declared arrival while passing alongside the platform on the adjacent track. Whenever reaching a station requires reversing through a switch mid-route, Conductor now first pulls the whole train clear past that switch (`Pulling past switch for ...`) and then reverses cleanly into the platform.
+- Fixed `OverSpot` checking 2D distance without verifying the track segment, so a train stopped on an adjacent parallel track is no longer misreported as having reached the platform waypoint.
+
 ### 0.2.22 (2026-12-20)
 - **Oppose Train end-station deadlock fix:** fixed a train waiting at an end station (e.g. Bryson) staying held when its opposing partner was heading for that *same* end station with the same direction flag (such as pulling into an end station from the yard or loop side). Any active partner targeting or already at our end station now releases the waiting train immediately so it clears the platform and both trains separate into opposite ends.
 - **Reroute** clicked on a train holding at an end station for an opposing train now releases the oppose hold so you can dispatch it immediately if needed.

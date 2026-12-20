@@ -710,6 +710,12 @@ namespace Conductor
                 Arrive(loco, plan, station.Stop);
                 return;
             }
+            // Finished a two-stage pull-past-switch move: now reverse cleanly into the station platform.
+            if (plan.Status.StartsWith("Pulling past switch") && OverSpot(loco, plan.Sent))
+            {
+                Head(loco, plan, station.Stop);
+                return;
+            }
             // Stopped short (aimed at the wrong end, a switch against it, a car in the way): try again, then give up.
             {
                 List<Car> cars = loco.EnumerateCoupled().ToList();
@@ -2122,11 +2128,77 @@ namespace Conductor
             plan.Phase = Phase.ToStation;
             plan.Station = stop.identifier;
             plan.Since = TimeWeather.Now.TotalSeconds;
+            // If reaching the platform requires reversing through a switch (e.g. exiting a parallel
+            // siding like Ela Gold Mine that rejoins past the depot), pull clear past that switch as
+            // its own first waypoint so Railroader's 1 m 3D IsUnderTrain check can't falsely complete
+            // the platform waypoint while passing alongside it on the converging track.
+            Location? pullPast = ReversalPoint(loco, platform.Value);
+            if (pullPast.HasValue)
+            {
+                plan.Aimed = true;
+                Send(loco, plan, pullPast.Value);
+                plan.Status = $"Pulling past switch for {stop.DisplayName}";
+                Journal.Info($"Conductor: {loco.DisplayName} pulling past switch to {Graph.LocationToString(pullPast.Value)} before reversing into {stop.DisplayName}.");
+                return;
+            }
             plan.Aimed = false;
             Send(loco, plan, platform.Value);
             plan.Status = plan.TurnBeforeBoard
                 ? $"Returning to {stop.DisplayName} to board{(Platforms.LastWasSiding ? " (siding)" : "")}"
                 : $"Heading for {stop.DisplayName}{(Platforms.LastWasSiding ? " (siding)" : "")}";
+        }
+
+        // If Auto Engineer's planned route to spot reverses direction mid-route after traveling > 5 m,
+        // returns a pull-past waypoint just beyond the reversal point; null when no switchback is needed.
+        private static Location? ReversalPoint(BaseLocomotive loco, Location spot)
+        {
+            LogRouteRefusals.Suppress = true;
+            try
+            {
+                Graph graph = Graph.Shared;
+                List<Car> train = loco.EnumerateCoupled().ToList();
+                float length = AutoEngineerPlanner.CalculateTotalLength(train);
+                var ae = new AutoEngineerOrdersHelper(loco, new AutoEngineerPersistence(loco.KeyValueObject));
+                var waypoint = new OrderWaypoint(Graph.LocationToString(spot), null);
+                if (!AutoEngineerPlanner.TryPlanRoute(loco, train, length, ae.Orders.Forward, waypoint, graph,
+                        out _, out List<RouteSearch.Step> route, out _, out _, out _)
+                    || route == null || route.Count < 3)
+                    return null;
+                float dist = 0f;
+                for (int i = 1; i < route.Count - 1; i++)
+                {
+                    dist += Mathf.Abs(route[i].Distance);
+                    if (route[i + 1].Direction != route[i].Direction && dist > 5f)
+                    {
+                        Location rev = route[i].Location;
+                        if (rev.segment == null)
+                            return null;
+                        // Nudge 3 m further (matching Railroader's ChangeDirectionPadding) when open track allows.
+                        try
+                        {
+                            Location nudged = graph.LocationByMoving(rev, 3f, false, true);
+                            if (Vector3.Distance(graph.GetPosition(nudged), graph.GetPosition(rev)) >= 2.5f)
+                                rev = nudged;
+                        }
+                        catch (Exception) { }
+                        Vector3 targetPos = graph.GetPosition(rev);
+                        Vector3 endA = graph.GetPosition(train[0].LocationFor(Car.LogicalEnd.A));
+                        Vector3 endB = graph.GetPosition(train[train.Count - 1].LocationFor(Car.LogicalEnd.B));
+                        if (Vector3.Distance(endA, targetPos) <= 4f || Vector3.Distance(endB, targetPos) <= 4f)
+                            return null;
+                        return rev;
+                    }
+                }
+                return null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+            finally
+            {
+                LogRouteRefusals.Suppress = false;
+            }
         }
 
         private static void Send(BaseLocomotive loco, Plan plan, Location location, int? mph = null)
@@ -2157,8 +2229,11 @@ namespace Conductor
             try
             {
                 Graph graph = Graph.Shared;
-                Vector3 spot = graph.GetPosition(graph.ResolveLocationString(sent));
-                return loco.EnumerateCoupled().Any(c => Fuel.Flat(graph.GetPosition(c.LocationF), spot) + Fuel.Flat(graph.GetPosition(c.LocationR), spot) < c.carLength + 2f);
+                Location target = graph.ResolveLocationString(sent);
+                Vector3 spot = graph.GetPosition(target);
+                return loco.EnumerateCoupled().Any(c =>
+                    (c.LocationF.segment == target.segment || c.LocationR.segment == target.segment)
+                    && Fuel.Flat(graph.GetPosition(c.LocationF), spot) + Fuel.Flat(graph.GetPosition(c.LocationR), spot) < c.carLength + 2f);
             }
             catch (Exception)
             {
