@@ -1066,6 +1066,9 @@ namespace Conductor
             }
 
             List<Station> otherRoute = Route(otherPlan);
+            Station far = FarEnd(otherRoute, stop.identifier, plan.Direction);
+            string farEndId = far?.Id ?? "";
+            string farEnd = far != null ? far.Name : "the far end";
             bool otherReady = otherPlan.OpposeReady && otherPlan.Phase == Phase.AtStation && !string.IsNullOrEmpty(otherPlan.Station);
             if (otherReady)
             {
@@ -1093,8 +1096,26 @@ namespace Conductor
                 otherPlan.OpposeClearedAt = otherPlan.Station;
                 otherPlan.OpposeReady = false;
             }
+            else
+            {
+                // If the partner is already heading toward our end (not finishing a turn/boarding at the
+                // far end), or is already at this same end, leave now so we oppose it instead of sitting
+                // here blocking our end while it drives toward us.
+                bool otherAtFarEnd = !string.IsNullOrEmpty(farEndId) && otherPlan.Station == farEndId
+                    && (otherPlan.Phase == Phase.AtStation || otherPlan.Phase == Phase.Turning
+                        || (otherPlan.Phase == Phase.ToStation && otherPlan.TurnBeforeBoard));
+                bool otherHeadingToUs = otherPlan.Direction != plan.Direction && !otherAtFarEnd;
+                bool otherAtOurEnd = otherPlan.Station == stop.identifier
+                    && (otherPlan.Phase == Phase.AtStation || otherPlan.Phase == Phase.Turning);
+                if (otherHeadingToUs || otherAtOurEnd)
+                {
+                    plan.OpposeReady = false;
+                    plan.OpposeClearedAt = "";
+                    Journal.Info($"Conductor: {loco.DisplayName} leaving {stop.DisplayName} without waiting: opposing train {other.DisplayName} is {(otherAtOurEnd ? $"also at {stop.DisplayName}" : $"already heading toward {stop.DisplayName}")}.");
+                    return false;
+                }
+            }
 
-            string farEnd = FarEndName(otherRoute, stop.identifier, plan.Direction);
             if (!plan.OpposeReady)
             {
                 plan.OpposeReady = true;
@@ -1104,17 +1125,15 @@ namespace Conductor
             return true;
         }
 
-        private static string FarEndName(List<Station> otherRoute, string ourStopId, int ourDir)
+        private static Station FarEnd(List<Station> otherRoute, string ourStopId, int ourDir)
         {
-            if (otherRoute != null && otherRoute.Count >= 2)
-            {
-                if (otherRoute[0].Id == ourStopId)
-                    return otherRoute[otherRoute.Count - 1].Name;
-                if (otherRoute[otherRoute.Count - 1].Id == ourStopId)
-                    return otherRoute[0].Name;
-                return ourDir > 0 ? otherRoute[otherRoute.Count - 1].Name : otherRoute[0].Name;
-            }
-            return "the far end";
+            if (otherRoute == null || otherRoute.Count < 2)
+                return null;
+            if (otherRoute[0].Id == ourStopId)
+                return otherRoute[otherRoute.Count - 1];
+            if (otherRoute[otherRoute.Count - 1].Id == ourStopId)
+                return otherRoute[0];
+            return ourDir > 0 ? otherRoute[otherRoute.Count - 1] : otherRoute[0];
         }
 
         // After unloading at an end station, turn empty before pulling back in to board.
