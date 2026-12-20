@@ -433,6 +433,14 @@ namespace Conductor
                     Station station = route.FirstOrDefault(s => s.Id == plan.Station);
                     Head(loco, plan, station != null ? station.Stop : NextFromHere(loco, plan, route));
                     break;
+                case Phase.AtStation:
+                    if (plan.OpposeReady)
+                    {
+                        plan.OpposeClearedAt = plan.Station;
+                        plan.OpposeReady = false;
+                        Journal.Info($"Conductor: {loco.DisplayName} rerouting: releasing oppose hold at {Name(route, plan.Station)}.");
+                    }
+                    break;
                 case Phase.ToFuel:
                     CarLoadTargetLoader loader = Fuel.Find(plan.Loader);
                     if (loader != null)
@@ -1099,19 +1107,24 @@ namespace Conductor
             else
             {
                 // If the partner is already heading toward our end (not finishing a turn/boarding at the
-                // far end), or is already at this same end, leave now so we oppose it instead of sitting
-                // here blocking our end while it drives toward us.
+                // far end), or is heading for / already at this same end (even with the same Direction,
+                // e.g. pulling into an end station from the yard or after a loop turn), leave now so we
+                // clear our end and oppose it rather than deadlocking at the platform.
                 bool otherAtFarEnd = !string.IsNullOrEmpty(farEndId) && otherPlan.Station == farEndId
                     && (otherPlan.Phase == Phase.AtStation || otherPlan.Phase == Phase.Turning
                         || (otherPlan.Phase == Phase.ToStation && otherPlan.TurnBeforeBoard));
                 bool otherHeadingToUs = otherPlan.Direction != plan.Direction && !otherAtFarEnd;
-                bool otherAtOurEnd = otherPlan.Station == stop.identifier
-                    && (otherPlan.Phase == Phase.AtStation || otherPlan.Phase == Phase.Turning);
-                if (otherHeadingToUs || otherAtOurEnd)
+                bool otherForOurEnd = otherPlan.Station == stop.identifier;
+                if (otherHeadingToUs || otherForOurEnd)
                 {
                     plan.OpposeReady = false;
                     plan.OpposeClearedAt = "";
-                    Journal.Info($"Conductor: {loco.DisplayName} leaving {stop.DisplayName} without waiting: opposing train {other.DisplayName} is {(otherAtOurEnd ? $"also at {stop.DisplayName}" : $"already heading toward {stop.DisplayName}")}.");
+                    string why = otherForOurEnd
+                        ? (otherPlan.Phase == Phase.AtStation || otherPlan.Phase == Phase.Turning
+                            ? $"also at {stop.DisplayName}"
+                            : $"heading for {stop.DisplayName}")
+                        : $"already heading toward {stop.DisplayName}";
+                    Journal.Info($"Conductor: {loco.DisplayName} leaving {stop.DisplayName} without waiting: opposing train {other.DisplayName} is {why}.");
                     return false;
                 }
             }

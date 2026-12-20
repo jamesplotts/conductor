@@ -42,6 +42,10 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.22 (2026-12-20)
+- **Oppose Train end-station deadlock fix:** fixed a train waiting at an end station (e.g. Bryson) staying held when its opposing partner was heading for that *same* end station with the same direction flag (such as pulling into an end station from the yard or loop side). Any active partner targeting or already at our end station now releases the waiting train immediately so it clears the platform and both trains separate into opposite ends.
+- **Reroute** clicked on a train holding at an end station for an opposing train now releases the oppose hold so you can dispatch it immediately if needed.
+
 ### 0.2.21 (2026-12-20)
 - **Oppose Train leaves immediately when partner is heading toward our end:** fixed an opposing train waiting at an end of the line (e.g. Bryson) for its partner to reach the far end (e.g. Sylva) while the partner was actually heading toward the *same* end (Bryson). A waiting train now departs right away when its partner is heading toward its end (outside a far-end turn/boarding) or is already at the same end, letting them meet on the line and sync up at opposite ends on the next arrival.
 - **Pulls out of head-on deadlocks:** when two Conductor trains meet head on and both stop with no passing siding between them that fits, the search for a siding behind used to come up empty — each train's readable way on is truncated at the other, so neither looks like it runs through the siding behind — and both just froze. It's now retried without that requirement: the train the tie-break picks (the one with the shorter reverse, or the lower id when equidistant) backs into the nearest passing siding behind and waits on the siding track, and the other train proceeds. Both trains work it out the same way, so only one backs up.
