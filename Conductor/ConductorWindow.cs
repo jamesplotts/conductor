@@ -340,7 +340,7 @@ namespace Conductor
                 section.AddLabel("<color=#E0A040>The game's timetable has no passenger trains. Turn the timetable on (Preferences) and add some in the Timetable window.</color>");
                 return;
             }
-            section.AddLabel("<size=85%>Tick the trains this engine runs. It calls at each train's stations in order and doesn't leave a station before the train's time there. At the end of one train it goes out as the next ticked train that leaves from there, turning on the wye first if it needs to. With Lay Up Overnight on, a wait of more than 90 minutes is spent parked, back at the platform 30 minutes before the train is due.</size>");
+            section.AddLabel("<size=85%>Tick the trains this engine runs. It calls at each train's stations in order and doesn't leave a station before the train's time there. At the end of one train it goes out as the next ticked train that leaves from there, turning on the wye first if it needs to. With Lay Up Overnight on, waits longer than 90 minutes are spent parked: overnight layovers return at Resume At (or 30 minutes before the first train if earlier), and daytime gaps return 30 minutes before the next train.</size>");
             if (running && plan.TimetableTrain.Length > 0)
                 section.AddField("Running As", () => { var t = Timetables.Find(new Plan(loco).TimetableTrain); return t != null ? Timetables.Describe(t) : new Plan(loco).TimetableTrain; }, UIPanelBuilder.Frequency.Periodic);
             foreach (Model.Ops.Timetable.Timetable.Train train in trains)
@@ -452,11 +452,14 @@ namespace Conductor
                 return;
             List<int> evening = Enumerable.Range(16 * 2, 16).Select(h => h * 30).ToList();
             List<int> morning = Enumerable.Range(3 * 2, 14).Select(h => h * 30).ToList();
-            section.AddField("Last Run Starts", section.AddDropdownIntPicker(evening, plan.LastRunMinutes, Layover.Clock, canWrite, m =>
+            if (!plan.Timetable)
             {
-                var p = new Plan(loco);
-                p.LastRunMinutes = m;
-            }));
+                section.AddField("Last Run Starts", section.AddDropdownIntPicker(evening, plan.LastRunMinutes, Layover.Clock, canWrite, m =>
+                {
+                    var p = new Plan(loco);
+                    p.LastRunMinutes = m;
+                }));
+            }
             section.AddField("Resume At", section.AddDropdownIntPicker(morning, plan.ResumeMinutes, Layover.Clock, canWrite, m =>
             {
                 var p = new Plan(loco);
@@ -495,7 +498,9 @@ namespace Conductor
                     }));
                 }
             }
-            section.AddLabel("<size=85%>Reaching an end of the line at or after the last run's start time, the train lets everyone off, takes nobody on, and parks: on a nearby repair track that gets the most cars onto it (the shop works on them overnight), else in a siding nearby, else at the station. At the resume time it comes back to the station and starts the day's service.</size>");
+            section.AddLabel(plan.Timetable
+                ? "<size=85%>In Timetable Mode, waits longer than 90 minutes are spent parked on a nearby repair track that fits the most cars (else a siding, else at the station). Overnight layovers return at Resume At (or 30 minutes before the first train if earlier); daytime gaps return 30 minutes before the next train.</size>"
+                : "<size=85%>Reaching an end of the line at or after the last run's start time, the train lets everyone off, takes nobody on, and parks: on a nearby repair track that gets the most cars onto it (the shop works on them overnight), else in a siding nearby, else at the station. At the resume time it comes back to the station and starts the day's service.</size>");
         }
 
         private static void Turning(UIPanelBuilder section, BaseLocomotive loco, bool canWrite)

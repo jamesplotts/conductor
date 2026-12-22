@@ -273,7 +273,8 @@ namespace Conductor
         {
             plan.Held = false;
             plan.Tries = 0;
-            plan.Since = TimeWeather.Now.TotalSeconds;
+            if (plan.Phase != Phase.Layover)
+                plan.Since = TimeWeather.Now.TotalSeconds;
             WaypointMode(loco, plan);
             List<Station> route = Route(plan);
             if (route.Count < 2)
@@ -345,7 +346,7 @@ namespace Conductor
             if (!moved)
             {
                 if (!plan.ParkedUp && plan.ParkSpot.Length > 0)
-                    Order(loco, plan, new OrderWaypoint(plan.ParkSpot, null), TurnMph(plan));
+                    Order(loco, plan, new OrderWaypoint(plan.ParkSpot, null), plan.SpeedMph);
                 return;
             }
             plan.ParkSpot = "";
@@ -485,7 +486,7 @@ namespace Conductor
                         plan.ParkedAt = where;
                         if (spot.HasValue)
                         {
-                            Send(loco, plan, spot.Value, TurnMph(plan));
+                            Send(loco, plan, spot.Value);
                             plan.Status = $"Going to park for the night {where}";
                         }
                         else
@@ -818,7 +819,10 @@ namespace Conductor
             }
             bool more = i >= 0 && i < route.Count - 1;
             double? dep = more ? Timetables.Departure(plan, stop.identifier) : null;
-            plan.LayingUp = plan.LayUp && i == 0 && dep.HasValue && dep.Value - TimeWeather.Now.TotalSeconds > TimetableLayUpGap;
+            double now = TimeWeather.Now.TotalSeconds;
+            plan.LayingUp = plan.LayUp && i == 0 && dep.HasValue
+                && dep.Value - now > TimetableLayUpGap
+                && TimetableWake(plan, dep.Value, now) - now > TimetableComeBack;
             if (!returnedFromTurn && more && NeedsEndTurn(loco, plan, stop, route))
             {
                 plan.TurnBeforeBoard = true;
@@ -871,12 +875,32 @@ namespace Conductor
             return due.HasValue ? Math.Min(due.Value, now) : now - Timetables.StartLate;
         }
 
-        // Timetable mode, laid up: until TimetableComeBack before the train is due away.
+        // When a laid-up Timetable Mode train should come back to the station, in game seconds:
+        // for an overnight layover (started before Resume At on the departure day), honor Resume At
+        // (or TimetableComeBack before departure if that's earlier); for a daytime gap, return
+        // TimetableComeBack before the next train is due away.
+        private static double TimetableWake(Plan plan, double dep, double startedAt)
+        {
+            const double DaySeconds = 86400.0;
+            double wake = dep - TimetableComeBack;
+            double resumeOnDepDay = Math.Floor(dep / DaySeconds) * DaySeconds + plan.ResumeMinutes * 60.0;
+            if (startedAt < resumeOnDepDay)
+                wake = Math.Min(wake, resumeOnDepDay);
+            return wake;
+        }
+
+        // Timetable mode, laid up: until TimetableWake (Resume At for overnight, else 30 min before departure).
         private static bool TimetableLaidUp(Plan plan, out string until)
         {
             double? dep = Timetables.Departure(plan, plan.Station);
-            until = dep.HasValue ? Timetables.Clock(dep.Value - TimetableComeBack) : "the next train";
-            return dep.HasValue && TimeWeather.Now.TotalSeconds < dep.Value - TimetableComeBack;
+            if (!dep.HasValue)
+            {
+                until = "the next train";
+                return false;
+            }
+            double wake = TimetableWake(plan, dep.Value, plan.Since);
+            until = Timetables.Clock(wake);
+            return TimeWeather.Now.TotalSeconds < wake;
         }
 
         private static string ResumeText(Plan plan)
@@ -1712,7 +1736,7 @@ namespace Conductor
             plan.ParkSpot = spot.HasValue ? Graph.LocationToString(spot.Value) : "";
             plan.ParkedAt = where;
             if (spot.HasValue)
-                Send(loco, plan, spot.Value, TurnMph(plan));
+                Send(loco, plan, spot.Value);
             plan.Status = $"Going to park for the night {where}";
             Journal.Info($"Conductor: {loco.DisplayName} laying up for the night {where}.");
             Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} is done for the night and will lay up {where} until {ResumeText(plan)}.");
