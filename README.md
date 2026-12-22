@@ -44,6 +44,10 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.24 (2026-12-21)
+- **Fixed `0.2.23` pull-past regression on distant crossovers/detours:** two-stage switchback pull-past (`ReversalPoint`) now only triggers when the train or pre-reversal route actually passes within 3 m sideways of the destination platform spot on another track (the exact condition that triggers Railroader's `< 1 m` 3D `IsUnderTrain` trap, such as Ela Gold Mine beside Ela's platform), never on distant crossovers or meet detours (such as Sylva–Whittier Dual Mainline).
+- `ReversalPoint` now verifies with `AutoEngineerPlanner.TryPlanRoute` that the pull-past waypoint is actually routable before issuing it, and `ToStation` automatically clears any unroutable `"Pulling past switch"` waypoint after 10 s and re-heads directly for the station so a train can never freeze on a stale pull-past waypoint.
+
 ### 0.2.23 (2026-12-20)
 - **Two-stage switchback into stations from converging sidings:** fixed trains getting hung up when approaching a station from a parallel/converging siding that rejoins the main past the depot (such as Ela Gold Mine converging beside Ela's platform): Railroader's Auto Engineer checks waypoint arrival by 3D distance (< 1 m) without checking the track segment, so it falsely declared arrival while passing alongside the platform on the adjacent track. Whenever reaching a station requires reversing through a switch mid-route, Conductor now first pulls the whole train clear past that switch (`Pulling past switch for ...`) and then reverses cleanly into the platform.
 - Fixed `OverSpot` checking 2D distance without verifying the track segment, so a train stopped on an adjacent parallel track is no longer misreported as having reached the platform waypoint.

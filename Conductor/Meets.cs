@@ -513,6 +513,9 @@ namespace Conductor
             return legs;
         }
 
+        // Whether the Auto Engineer currently holds a planned route for this locomotive.
+        public static bool HasRoute(BaseLocomotive loco) => RouteOf(loco, 50f) != null;
+
         // The rest of a train's Auto Engineer route, as far as this.
         // untilReversal: stop where the train changes direction (a switching move doesn't come on past it).
         private static List<Leg> RouteOf(BaseLocomotive loco, float limit, bool untilReversal = false)

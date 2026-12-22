@@ -703,6 +703,16 @@ namespace Conductor
                     Send(loco, plan, platform.Value);
                 return;
             }
+            // If a two-stage pull-past waypoint became unroutable (or was saved from an earlier build),
+            // don't sit frozen retrying it every 10 s forever: clear it and re-head to the station.
+            if (plan.Status.StartsWith("Pulling past switch") && ae.Orders.Waypoint.HasValue
+                && loco.IsStopped(2f) && !Meets.HasRoute(loco) && TimeWeather.Now.TotalSeconds - plan.Since > 10.0)
+            {
+                Journal.Warning($"Conductor: {loco.DisplayName} couldn't route to pull-past waypoint {plan.Sent}; heading directly for {station.Name}.");
+                ae.ClearWaypoint();
+                Head(loco, plan, station.Stop);
+                return;
+            }
             if (!loco.IsStopped(2f) || ae.Orders.Waypoint.HasValue)
                 return;
             if (AtStation(loco, station.Stop))
@@ -2148,8 +2158,10 @@ namespace Conductor
                 : $"Heading for {stop.DisplayName}{(Platforms.LastWasSiding ? " (siding)" : "")}";
         }
 
-        // If Auto Engineer's planned route to spot reverses direction mid-route after traveling > 5 m,
-        // returns a pull-past waypoint just beyond the reversal point; null when no switchback is needed.
+        // If Auto Engineer's planned route to spot reverses direction mid-route AND passes within 3 m
+        // sideways of spot on another track before reversing (which would trigger Railroader's 1 m 3D
+        // IsUnderTrain false arrival, e.g. Ela Gold Mine converging beside Ela's platform), returns a
+        // verified-routable pull-past waypoint beyond that switch; otherwise returns null.
         private static Location? ReversalPoint(BaseLocomotive loco, Location spot)
         {
             LogRouteRefusals.Suppress = true;
@@ -2164,29 +2176,47 @@ namespace Conductor
                         out _, out List<RouteSearch.Step> route, out _, out _, out _)
                     || route == null || route.Count < 3)
                     return null;
+                Vector3 spotPos = graph.GetPosition(spot);
+                bool passesNearSpot = train.Any(c =>
+                    c.LocationF.segment != spot.segment && c.LocationR.segment != spot.segment
+                    && PointToSegmentDist(spotPos, graph.GetPosition(c.LocationF), graph.GetPosition(c.LocationR)) < 3f);
                 float dist = 0f;
                 for (int i = 1; i < route.Count - 1; i++)
                 {
+                    if (!passesNearSpot && route[i].Location.segment != spot.segment
+                        && PointToSegmentDist(spotPos, route[i - 1].Position, route[i].Position) < 3f)
+                        passesNearSpot = true;
                     dist += Mathf.Abs(route[i].Distance);
                     if (route[i + 1].Direction != route[i].Direction && dist > 5f)
                     {
-                        Location rev = route[i].Location;
-                        if (rev.segment == null)
+                        if (!passesNearSpot)
                             return null;
-                        // Nudge 3 m further (matching Railroader's ChangeDirectionPadding) when open track allows.
+                        Location rawRev = route[i].Location;
+                        if (rawRev.segment == null)
+                            return null;
+                        var candidates = new List<Location>();
+                        // Prefer 3 m further (matching Railroader's ChangeDirectionPadding) when open track allows.
                         try
                         {
-                            Location nudged = graph.LocationByMoving(rev, 3f, false, true);
-                            if (Vector3.Distance(graph.GetPosition(nudged), graph.GetPosition(rev)) >= 2.5f)
-                                rev = nudged;
+                            Location nudged = graph.LocationByMoving(rawRev, 3f, false, true);
+                            if (Vector3.Distance(graph.GetPosition(nudged), graph.GetPosition(rawRev)) >= 2.5f)
+                                candidates.Add(nudged);
                         }
                         catch (Exception) { }
-                        Vector3 targetPos = graph.GetPosition(rev);
+                        candidates.Add(rawRev);
                         Vector3 endA = graph.GetPosition(train[0].LocationFor(Car.LogicalEnd.A));
                         Vector3 endB = graph.GetPosition(train[train.Count - 1].LocationFor(Car.LogicalEnd.B));
-                        if (Vector3.Distance(endA, targetPos) <= 4f || Vector3.Distance(endB, targetPos) <= 4f)
-                            return null;
-                        return rev;
+                        foreach (Location cand in candidates)
+                        {
+                            Vector3 targetPos = graph.GetPosition(cand);
+                            if (Vector3.Distance(endA, targetPos) <= 4f || Vector3.Distance(endB, targetPos) <= 4f)
+                                continue;
+                            var testWpt = new OrderWaypoint(Graph.LocationToString(cand), null);
+                            if (AutoEngineerPlanner.TryPlanRoute(loco, train, length, ae.Orders.Forward, testWpt, graph,
+                                    out _, out _, out _, out _, out _))
+                                return cand;
+                        }
+                        return null;
                     }
                 }
                 return null;
@@ -2199,6 +2229,16 @@ namespace Conductor
             {
                 LogRouteRefusals.Suppress = false;
             }
+        }
+
+        private static float PointToSegmentDist(Vector3 p, Vector3 a, Vector3 b)
+        {
+            Vector3 ab = b - a;
+            float lenSq = ab.sqrMagnitude;
+            if (lenSq < 1e-6f)
+                return Vector3.Distance(p, a);
+            float t = Mathf.Clamp01(Vector3.Dot(p - a, ab) / lenSq);
+            return Vector3.Distance(p, a + ab * t);
         }
 
         private static void Send(BaseLocomotive loco, Plan plan, Location location, int? mph = null)
