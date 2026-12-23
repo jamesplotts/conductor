@@ -151,6 +151,16 @@ namespace Conductor
             plan.OpposeClearedAt = "";
             WaypointQueueGuard.Setup(Patcher.Harmony);
             WaypointQueueGuard.Release(loco, plan);
+            int aboard = loco.EnumerateCoupled().Where(c => c.IsPassengerCar())
+                .Sum(c => (c.GetPassengerMarker() ?? PassengerMarker.Empty()).TotalPassengers);
+            if (plan.LayUp && Layover.IsNight(plan) && !AtStation(loco, route[nearest].Stop) && aboard == 0)
+            {
+                Station endStop = nearest == 0 || nearest == route.Count - 1
+                    ? route[nearest]
+                    : (Fuel.Flat(at, Center(route[0].Stop)) <= Fuel.Flat(at, Center(route[route.Count - 1].Stop)) ? route[0] : route[route.Count - 1]);
+                BeginLayoverAtStart(loco, plan, endStop.Stop);
+                return null;
+            }
             if (AtStation(loco, route[nearest].Stop))
             {
                 Arrive(loco, plan, route[nearest].Stop);
@@ -216,14 +226,49 @@ namespace Conductor
             WaypointQueueGuard.Setup(Patcher.Harmony);
             WaypointQueueGuard.Release(loco, plan);
             Timetables.SyncSymbol(loco, train.Name);
+            double now = TimeWeather.Now.TotalSeconds;
+            double? due = Timetables.Departure(plan, start.Id);
+            int aboard = loco.EnumerateCoupled().Where(c => c.IsPassengerCar())
+                .Sum(c => (c.GetPassengerMarker() ?? PassengerMarker.Empty()).TotalPassengers);
+            bool layUpNow = plan.LayUp && start.Id == route[0].Id && due.HasValue
+                && due.Value - now > TimetableLayUpGap
+                && TimetableWake(plan, due.Value, now) - now > TimetableComeBack;
+            if (layUpNow && !AtStation(loco, start.Stop) && aboard == 0)
+            {
+                BeginLayoverAtStart(loco, plan, start.Stop, $"next train {train.DisplayStringShort} from {start.Name} at {Timetables.Clock(due.Value)}");
+                return null;
+            }
             if (AtStation(loco, start.Stop))
                 Arrive(loco, plan, start.Stop);
             else
                 Head(loco, plan, start.Stop);
-            double? due = Timetables.Departure(plan, start.Id);
             Journal.Info($"Conductor: {loco.DisplayName} running timetable train {train.DisplayStringShort} from {start.Name}.");
             Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} is running timetable train {train.DisplayStringShort} from {start.Name}{(due.HasValue ? ", due away at " + Timetables.Clock(due.Value) : "")}.");
             return null;
+        }
+
+        // Started during an overnight/layup window with no passengers aboard: stay put if already on a
+        // repair track, else go straight to park without making a pointless trip to the station first.
+        private static void BeginLayoverAtStart(BaseLocomotive loco, Plan plan, PassengerStop endStop, string nextNote = null)
+        {
+            plan.Station = endStop.identifier;
+            plan.LayingUp = true;
+            SetDestinations(loco, new List<string>());
+            if (Layover.OnRepairTrack(loco, out string where))
+            {
+                plan.Phase = Phase.Layover;
+                plan.ParkedUp = true;
+                plan.ParkSpot = "";
+                plan.ParkedAt = where;
+                plan.Since = TimeWeather.Now.TotalSeconds;
+                string until = ResumeText(plan);
+                plan.Status = $"Laid up {where} until {until}";
+                string extra = string.IsNullOrEmpty(nextNote) ? "" : $" ({nextNote})";
+                Journal.Info($"Conductor: {loco.DisplayName} already parked {where}; staying laid up until {until}{extra}.");
+                Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} is laid up {where} until {until}{extra}.");
+                return;
+            }
+            StartLayover(loco, plan, endStop);
         }
 
         public static void End(BaseLocomotive loco, string why)

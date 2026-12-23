@@ -44,6 +44,10 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.26 (2026-12-23)
+- **Higher Turn Speed choices:** expanded the **Turn Speed** dropdown from `10–20 mph` up to `45 mph` (`10, 15, 20, 25, 30, 35, 40, 45 mph`) for long wye tails and turning loops (still capped by the train's main **Speed** and track speed limits; coupling stays at 10 mph).
+- **No pointless station trip when starting during a layup window:** clicking **Start** in Timetable Mode or shuttle mode when **Lay Up Overnight** already applies and no passengers are aboard (such as after the last service of the day) now keeps the train parked if it's already standing on a repair track, or sends it straight to park instead of driving to the station and immediately turning around back to the repair track.
+
 ### 0.2.25 (2026-12-22)
 - **Timetable Mode overnight layover now honors Resume At:** fixed Timetable Mode ignoring **Resume At** and always waiting until 30 minutes before the first departure. Overnight layovers now return at **Resume At** (or 30 minutes before the first departure if that's earlier, so early trains are never missed); daytime gaps (> 90 minutes) continue to return 30 minutes before the next departure. Also hid the unused **Last Run Starts** picker in Timetable Mode and updated the Overnight/Timetable labels.
 - **Full line speed to overnight layover spots:** fixed Conductor capping the Auto Engineer speed at 10 mph (`TurnMph`, the coupling speed) when heading to an overnight repair track or siding. It now uses the train's normal **Speed** setting so the Auto Engineer runs at track speed on the main line and obeys yard/siding speed limits automatically.

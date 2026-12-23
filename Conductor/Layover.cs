@@ -45,6 +45,33 @@ namespace Conductor
             return $"{(h % 12 == 0 ? 12 : h % 12)}:{m:00} {(h < 12 ? "am" : "pm")}";
         }
 
+        // Whether any car of this train is already standing on a repair track.
+        public static bool OnRepairTrack(BaseLocomotive loco, out string where)
+        {
+            where = null;
+            var mine = new HashSet<Car>(loco.EnumerateCoupled());
+            var onSpan = new List<Car>();
+            foreach (RepairTrack repair in OpsController.Shared.AllIndustryComponents.OfType<RepairTrack>())
+            {
+                Industry industry = repair.Industry;
+                if (industry == null)
+                    continue;
+                foreach (TrackSpan span in repair.TrackSpans)
+                {
+                    if (span == null)
+                        continue;
+                    onSpan.Clear();
+                    TrainController.Shared.GetCarsOnSpan(span, onSpan);
+                    if (onSpan.Any(c => mine.Contains(c)))
+                    {
+                        where = "at " + industry.DisplayName;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         // Where to park for the night: on a nearby repair track that gets the most cars onto it
         // (even if the tail overhangs the yard lead), so the shop works on them overnight; else on a
         // passing siding nearby (the siding rather than the main); else null, to stay at the station.

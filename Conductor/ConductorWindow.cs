@@ -510,7 +510,7 @@ namespace Conductor
                 var p = new Plan(loco);
                 p.TurnOnWyes = on;
             }, canWrite);
-            section.AddField("Turn Speed", section.AddDropdownIntPicker(new List<int> { 10, 15, 20 }, new Plan(loco).TurnSpeedMph, mph => $"{mph} mph", canWrite, mph =>
+            section.AddField("Turn Speed", section.AddDropdownIntPicker(new List<int> { 10, 15, 20, 25, 30, 35, 40, 45 }, new Plan(loco).TurnSpeedMph, mph => $"{mph} mph", canWrite, mph =>
             {
                 var p = new Plan(loco);
                 p.TurnSpeedMph = mph;
