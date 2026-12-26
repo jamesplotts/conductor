@@ -198,14 +198,200 @@ namespace Conductor
             return PointAt(chain, past, target);
         }
 
+        // Departing spot on `here`'s platform facing `next` with `leadingEnd` at the front: returns
+        // the nose location `mark` (oriented in the departing direction), the trailing `bodyToward`,
+        // whether a siding was chosen, and preferred body junction turns along the span / main line.
+        public static bool TryDepartingSpot(PassengerStop here, PassengerStop next, BaseLocomotive loco,
+            bool preferSiding, string chosenSpanId, ConsistEnd leadingEnd,
+            out Location mark, out BodyToward bodyToward, out bool isSiding, out List<JunctionTurn> preferredTurns)
+        {
+            mark = default;
+            bodyToward = BodyToward.Unspecified;
+            isSiding = false;
+            preferredTurns = null;
+            if (here == null || next == null || loco == null || Graph.Shared == null)
+                return false;
+            List<TrackSpan> spans = here.TrackSpans.Where(s => s != null && s.lower.HasValue && s.upper.HasValue).ToList();
+            if (spans.Count == 0)
+                return false;
+            Graph graph = Graph.Shared;
+            List<Car> train = loco.EnumerateCoupled().ToList();
+            float length = AutoEngineerPlanner.CalculateTotalLength(train);
+            bool hasCoaches = train.Any(c => c.IsPassengerCar());
+            List<TrackSpan> ordered = spans.Count == 1 ? spans : OrderMainFirst(graph, here, spans);
+            var scores = spans.ToDictionary(s => s, s => TrackScore(graph, s));
+
+            bool TrySpan(TrackSpan span, bool trySiding, out Location spot, out bool usedSiding, out HashSet<TrackSegment> spanSegs)
+            {
+                spot = default;
+                usedSiding = false;
+                spanSegs = null;
+                SpanChain chain = SpanChain.Build(graph, span);
+                if (chain == null)
+                    return false;
+                Approach approach = DeduceDepartingApproach(graph, chain, next, loco, leadingEnd);
+                if (trySiding)
+                {
+                    SidingInfo siding = Siding(graph, span);
+                    if (siding != null && siding.Room >= length)
+                    {
+                        Location? sSpot = InSiding(graph, here, span, siding, loco, train, length, approach);
+                        if (sSpot.HasValue)
+                        {
+                            spot = sSpot.Value;
+                            usedSiding = true;
+                            spanSegs = chain.Segments;
+                            return true;
+                        }
+                    }
+                }
+                spot = StopOnSpan(graph, here, span, loco, train, length, approach, out float chosenTarget);
+                if (hasCoaches && chosenTarget < approach.Overshoot + 1f)
+                    return false;
+                spanSegs = chain.Segments;
+                return true;
+            }
+
+            Location chosenSpot;
+            HashSet<TrackSegment> chosenSegs;
+            if (!string.IsNullOrEmpty(chosenSpanId))
+            {
+                TrackSpan picked = spans.FirstOrDefault(s => s.id == chosenSpanId);
+                if (picked != null)
+                {
+                    bool pickedSiding = picked != ordered[0] && scores[picked] >= scores[ordered[0]];
+                    if (!TrySpan(picked, pickedSiding, out chosenSpot, out bool usedSiding, out chosenSegs))
+                        return false;
+                    mark = chosenSpot;
+                    bodyToward = WaypointPose.ToBodyToward(mark.end);
+                    isSiding = usedSiding || pickedSiding;
+                    preferredTurns = BuildBodyTurns(graph, mark, bodyToward, length, chosenSegs);
+                    return true;
+                }
+            }
+
+            List<TrackSpan> candidates = spans;
+            if (spans.Count > 1)
+            {
+                var nextSegs = new HashSet<TrackSegment>();
+                if (next.identifier != here.identifier)
+                {
+                    foreach (TrackSpan ns in next.TrackSpans.Where(s => s != null))
+                        foreach (TrackSegment seg in ns.GetSegments().Where(seg => seg != null))
+                            nextSegs.Add(seg);
+                }
+                if (nextSegs.Count > 0)
+                {
+                    var empty = new HashSet<TrackSegment>();
+                    var through = spans.ToDictionary(s => s, s => ThroughScore(graph, s, empty, nextSegs));
+                    int bestThrough = through.Values.Max();
+                    if (bestThrough > 0 && through.Values.Any(v => v < bestThrough))
+                    {
+                        candidates = spans.Where(s => through[s] == bestThrough).ToList();
+                        ordered = ordered.Where(s => through[s] == bestThrough).ToList();
+                    }
+                }
+            }
+
+            if (preferSiding && candidates.Count > 1)
+            {
+                var sidings = candidates.Select(s => (span: s, siding: Siding(graph, s)))
+                    .Where(x => x.siding != null && x.siding.Room >= length)
+                    .OrderByDescending(x => x.siding.Score).ThenByDescending(x => x.span.Length).ToList();
+                foreach (var candidate in sidings)
+                {
+                    if (!candidates.Any(s => s != candidate.span && scores[s] < candidate.siding.Score))
+                        continue;
+                    SpanChain chain = SpanChain.Build(graph, candidate.span);
+                    if (chain == null)
+                        continue;
+                    Approach approach = DeduceDepartingApproach(graph, chain, next, loco, leadingEnd);
+                    Location? sSpot = InSiding(graph, here, candidate.span, candidate.siding, loco, train, length, approach);
+                    if (sSpot.HasValue)
+                    {
+                        mark = sSpot.Value;
+                        bodyToward = WaypointPose.ToBodyToward(mark.end);
+                        isSiding = true;
+                        preferredTurns = BuildBodyTurns(graph, mark, bodyToward, length, chain.Segments);
+                        return true;
+                    }
+                }
+            }
+
+            if (!TrySpan(ordered[0], false, out chosenSpot, out _, out chosenSegs))
+                return false;
+            mark = chosenSpot;
+            bodyToward = WaypointPose.ToBodyToward(mark.end);
+            isSiding = false;
+            preferredTurns = BuildBodyTurns(graph, mark, bodyToward, length, chosenSegs);
+            return true;
+        }
+
+        // Walks backwards along a posed train's trailing body from `mark` toward `bodyToward`,
+        // recording preferred junction turns (staying on `preferredSegments` first, else taking the
+        // main/priority branch at facing switches) so a thrown spur switch behind a platform doesn't
+        // hijack or block a posed waypoint.
+        public static List<JunctionTurn> BuildBodyTurns(Graph graph, Location mark, BodyToward bodyToward, float length, HashSet<TrackSegment> preferredSegments)
+        {
+            var turns = new List<JunctionTurn>();
+            if (graph == null || mark.segment == null || bodyToward == BodyToward.Unspecified || length <= 0f)
+                return turns;
+            Location cursor = WaypointPose.IntoBody(mark, bodyToward);
+            float covered = 0f;
+            var visited = new HashSet<TrackNode>();
+            var continuations = new List<TrackSegment>();
+            for (int guard = 0; guard < 200 && covered < length; guard++)
+            {
+                TrackSegment seg = cursor.segment;
+                if (seg == null)
+                    break;
+                float rem = cursor.DistanceUntilEnd();
+                if (rem >= length - covered)
+                    break;
+                covered += rem;
+                TrackNode node = cursor.EndIsA ? seg.b : seg.a;
+                if (node == null || !visited.Add(node))
+                    break;
+                continuations.Clear();
+                RouteWalker.GetContinuations(graph, node, seg, continuations);
+                if (continuations.Count == 0)
+                    break;
+                TrackSegment next;
+                if (continuations.Count == 1)
+                {
+                    next = continuations[0];
+                }
+                else
+                {
+                    next = null;
+                    if (preferredSegments != null)
+                        next = continuations.FirstOrDefault(s => s != null && preferredSegments.Contains(s) && s.GroupEnabled && s.Available);
+                    if (next == null && graph.IsSwitch(node) && graph.DecodeSwitchAt(node, out TrackSegment enter, out _, out _) && seg == enter)
+                        next = OpenOnwardFromPoints(graph, node, enter);
+                    if (next == null)
+                        next = continuations.FirstOrDefault(s => s != null && s.GroupEnabled && s.Available) ?? continuations[0];
+                }
+                if (next == null)
+                    break;
+                if (TrackPlacement.IsJunction(graph, node))
+                    turns.Add(new JunctionTurn(node.id, seg.id, next.id));
+                cursor = new Location(next, 0f, next.EndForNode(node));
+            }
+            return turns;
+        }
+
         // Where to stop on a platform span: centered on the station building when loaded (keeping the
         // whole train on the platform where it fits), never past the safe limit past the far end.
-        private static Location StopOnSpan(Graph graph, PassengerStop stop, TrackSpan span, BaseLocomotive loco, List<Car> train, float length)
+        private static Location StopOnSpan(Graph graph, PassengerStop stop, TrackSpan span, BaseLocomotive loco, List<Car> train, float length) =>
+            StopOnSpan(graph, stop, span, loco, train, length, null, out _);
+
+        private static Location StopOnSpan(Graph graph, PassengerStop stop, TrackSpan span, BaseLocomotive loco, List<Car> train, float length, Approach? forcedApproach, out float chosenTarget)
         {
+            chosenTarget = 0f;
             SpanChain chain = SpanChain.Build(graph, span);
             if (chain == null)
                 return span.lower.Value;
-            Approach approach = DeduceApproach(graph, chain, loco, train, length);
+            Approach approach = forcedApproach ?? DeduceApproach(graph, chain, loco, train, length);
             if (!approach.UpperFar)
                 chain = chain.Reversed();
             float total = chain.Length;
@@ -260,6 +446,7 @@ namespace Conductor
                     LastWhy += "building too far, so far-most; ";
                 }
             }
+            chosenTarget = target;
             Location spot = PointAt(chain, past, target);
             LastWhy += $"spot {P(graph, spot)}";
             return spot;
@@ -268,12 +455,12 @@ namespace Conductor
         // In a passing siding: keep the entire train clear of both switches by Wyes.Clearance AND
         // keep at least one coach on the platform track. Returns null if both can't be met at once
         // (so StopAt falls back to the main line).
-        private static Location? InSiding(Graph graph, PassengerStop stop, TrackSpan span, SidingInfo siding, BaseLocomotive loco, List<Car> train, float length)
+        private static Location? InSiding(Graph graph, PassengerStop stop, TrackSpan span, SidingInfo siding, BaseLocomotive loco, List<Car> train, float length, Approach? forcedApproach = null)
         {
             SpanChain chain = SpanChain.Build(graph, span);
             if (chain == null)
                 return null;
-            Approach approach = DeduceApproach(graph, chain, loco, train, length);
+            Approach approach = forcedApproach ?? DeduceApproach(graph, chain, loco, train, length);
             if (!approach.UpperFar)
                 chain = chain.Reversed();
 
@@ -444,6 +631,81 @@ namespace Conductor
             ConsistEnd fallbackLead = LeadingEndToward(graph, train, center);
             MeasureEnds(loco, fallbackLead, out float fOv, out float fTail);
             return new Approach { UpperFar = fallbackUpperFar, Overshoot = fOv, TailNonCoach = fTail, How = "flat-fallback" };
+        }
+
+        // Orients a platform span in the departing direction toward `next` (far end toward `next`),
+        // measuring non-coach overshoot for `leadingEnd` at the front.
+        private static Approach DeduceDepartingApproach(Graph graph, SpanChain chain, PassengerStop next, BaseLocomotive loco, ConsistEnd leadingEnd)
+        {
+            PlainWalk lowerOut = WalkPlainToSwitch(graph, chain.First.Enter, chain.First.Segment, chain.First.StartDist);
+            PlainWalk upperOut = WalkPlainToSwitch(graph, chain.Last.Exit, chain.Last.Segment, chain.Last.Segment.GetLength() - chain.Last.EndDist);
+            bool upperIsDeparting;
+            string how;
+            if (lowerOut.DeadEnd != upperOut.DeadEnd)
+            {
+                upperIsDeparting = lowerOut.DeadEnd;
+                how = "depart-dead-end";
+            }
+            else
+            {
+                var nextSegs = new HashSet<TrackSegment>();
+                Location? nextProbe = null;
+                if (next != null)
+                {
+                    foreach (TrackSpan ns in next.TrackSpans.Where(s => s != null))
+                    {
+                        if (!nextProbe.HasValue && ns.lower.HasValue && ns.upper.HasValue)
+                        {
+                            SpanChain nc = SpanChain.Build(graph, ns);
+                            if (nc != null)
+                                nextProbe = nc.LocationAt(nc.Length * 0.5f);
+                        }
+                        foreach (TrackSegment seg in ns.GetSegments().Where(seg => seg != null))
+                            nextSegs.Add(seg);
+                    }
+                }
+                bool exitUpper = nextSegs.Count > 0 && CanWalkForward(graph, chain.Last.Segment, chain.Last.Exit, nextSegs);
+                bool exitLower = nextSegs.Count > 0 && CanWalkForward(graph, chain.First.Segment, chain.First.Enter, nextSegs);
+                if (exitUpper != exitLower)
+                {
+                    upperIsDeparting = exitUpper;
+                    how = "depart-walk";
+                }
+                else if (nextProbe.HasValue)
+                {
+                    float probeInset = Mathf.Min(1f, chain.Length * 0.25f);
+                    Location lowerProbe = chain.LocationAt(probeInset);
+                    Location upperProbe = chain.LocationAt(chain.Length - probeInset);
+                    var rLo = new List<RouteSearch.Step>();
+                    var rHi = new List<RouteSearch.Step>();
+                    bool okLo = graph.FindRoute(lowerProbe, nextProbe.Value, HeuristicCosts.AutoEngineer, rLo, out _, false, 0f, 0f, 5000, null, null, null, false, ConsistEnd.A);
+                    bool okHi = graph.FindRoute(upperProbe, nextProbe.Value, HeuristicCosts.AutoEngineer, rHi, out _, false, 0f, 0f, 5000, null, null, null, false, ConsistEnd.A);
+                    if (okLo && okHi)
+                    {
+                        float dLo = RouteDistance(rLo), dHi = RouteDistance(rHi);
+                        upperIsDeparting = dHi <= dLo;
+                        how = $"depart-route ({dLo:0} vs {dHi:0} m)";
+                    }
+                    else if (okLo != okHi)
+                    {
+                        upperIsDeparting = okHi;
+                        how = "depart-single-route";
+                    }
+                    else
+                    {
+                        Vector3 nextPos = graph.GetPosition(nextProbe.Value);
+                        upperIsDeparting = Fuel.Flat(graph.GetPosition(chain.EndLocation), nextPos) <= Fuel.Flat(graph.GetPosition(chain.StartLocation), nextPos);
+                        how = "depart-flat";
+                    }
+                }
+                else
+                {
+                    upperIsDeparting = true;
+                    how = "depart-default";
+                }
+            }
+            MeasureEnds(loco, leadingEnd, out float ov, out float tail);
+            return new Approach { UpperFar = upperIsDeparting, Overshoot = ov, TailNonCoach = tail, How = how };
         }
 
         private static void RouteStart(BaseLocomotive loco, out Location start, out ConsistEnd startEnd)
@@ -692,7 +954,7 @@ namespace Conductor
                 foreach (var p in back.Pieces)
                 {
                     if (covered + p.length >= d)
-                        return OnSegment(p.segment, p.enter, p.startDist + (d - covered));
+                        return OnSegment(p.segment, p.enter, p.startDist + (d - covered)).Flipped();
                     covered += p.length;
                 }
                 return chain.StartLocation;

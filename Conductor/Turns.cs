@@ -5,6 +5,7 @@ using HarmonyLib;
 using Model;
 using Model.AI;
 using Track;
+using Track.Search;
 using UnityEngine;
 
 namespace Conductor
@@ -76,6 +77,12 @@ namespace Conductor
         public static string Go(Location where, string note) => "go" + Sep + Graph.LocationToString(where) + Sep + note;
         // A waypoint the train runs through without stopping (it only picks the route).
         public static string Via(Location where, string note) => "via" + Sep + Graph.LocationToString(where) + Sep + note;
+        // A posed waypoint: Railroader's pathfinder routes smoothly through any nearby wye or turning
+        // loop to place the train at `where` with its front ("F") or rear ("R") consist end on the mark
+        // and its body trailing toward `bodyToward` ("A" or "B").
+        public static string Pose(Location where, bool frontEnd, BodyToward bodyToward, string note) =>
+            "pose" + Sep + Graph.LocationToString(where) + Sep + (frontEnd ? "F" : "R") + Sep
+            + (bodyToward == BodyToward.SegmentEndA ? "A" : "B") + Sep + note;
         private static string Couple(Location where, Car car, string note) => "couple" + Sep + Graph.LocationToString(where) + Sep + car.id + Sep + note;
         private static string Cut(Car car, bool fromLoco, string note) => "cut" + Sep + car.id + Sep + (fromLoco ? "loco" : "train") + Sep + note;
 

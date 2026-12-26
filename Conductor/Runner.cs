@@ -8,6 +8,7 @@ using Game.Messages;
 using Game.State;
 using Model;
 using Model.AI;
+using Model.AI.Waypoints;
 using Model.Ops;
 using Model.Definition.Data;
 using Model.Ops.Definition;
@@ -1444,15 +1445,25 @@ namespace Conductor
                 return "";
             }
             List<string> steps;
-            if (needTurn && !atFront && length <= wye.TailRoom)
+            OrderWaypoint? preplanned = null;
+            PassengerStop here = PassengerStop.FindAll().FirstOrDefault(s => s.identifier == stationId);
+            if (needTurn && !atFront && (length <= wye.TailRoom || wye.Loop != null))
             {
-                // The whole train: in by one leg, all the way into the tail, out by the other leg.
-                steps = Turns.WyeSteps(graph, wye, length, toward, "the train");
-            }
-            else if (needTurn && !atFront && wye.Loop != null)
-            {
-                // Too long for the tail, but the tail runs on round a loop: the whole train goes round.
-                steps = Turns.LoopSteps(graph, wye, length, "the train");
+                if (FrontOutermost(loco) && TryPosedWholeTurn(loco, plan, here, next, wye, length, true, toward, out string posedStep, out OrderWaypoint posedOrder))
+                {
+                    steps = new List<string> { posedStep };
+                    preplanned = posedOrder;
+                }
+                else if (length <= wye.TailRoom)
+                {
+                    // Fallback: in by one leg, all the way into the tail, out by the other leg.
+                    steps = Turns.WyeSteps(graph, wye, length, toward, "the train");
+                }
+                else
+                {
+                    // Fallback: too long for the tail, round the loop off the tail.
+                    steps = Turns.LoopSteps(graph, wye, length, "the train");
+                }
             }
             else if (!needTurn && !atFront && Turns.HasPlacedCars(train))
             {
@@ -1465,8 +1476,16 @@ namespace Conductor
                     pushing = true;
                     return wye == null ? "" : $"is pushing its train; the wye at {wye.Name} is too short to turn the whole train ({wye.TailRoom:0} m of tail for {length:0} m), so it'll put it right at the next wye that fits.";
                 }
-                steps = length <= wye.TailRoom ? Turns.WyeSteps(graph, wye, length, toward, "the train").ToList() : Turns.LoopSteps(graph, wye, length, "the train");
-                steps.Add("again");
+                if (RearOutermost(loco) && TryPosedWholeTurn(loco, plan, here, next, wye, length, false, toward, out string posedStep, out OrderWaypoint posedOrder))
+                {
+                    steps = new List<string> { posedStep, "again" };
+                    preplanned = posedOrder;
+                }
+                else
+                {
+                    steps = length <= wye.TailRoom ? Turns.WyeSteps(graph, wye, length, toward, "the train").ToList() : Turns.LoopSteps(graph, wye, length, "the train");
+                    steps.Add("again");
+                }
             }
             else
             {
@@ -1483,8 +1502,142 @@ namespace Conductor
             plan.TurnStep = 0;
             plan.Tries = 0;
             plan.Phase = Phase.Turning;
-            IssueStep(loco, plan, steps[0]);
+            IssueStep(loco, plan, steps[0], preplanned);
             return null;
+        }
+
+        // True when no coaches sit ahead of the locomotive's front pilot (normal lead or double-header).
+        private static bool FrontOutermost(BaseLocomotive loco)
+        {
+            Car.LogicalEnd front = loco.EndToLogical(Car.End.F);
+            return loco.EnumerateCoupled(front).TakeWhile(c => c != loco).All(c => c.CarType.IsLocomotive || c.CarType.IsTender);
+        }
+
+        // True when no coaches sit behind the locomotive's rear coupler (e.g. pushing from the tail).
+        private static bool RearOutermost(BaseLocomotive loco)
+        {
+            Car.LogicalEnd rear = loco.EndToLogical(Car.End.R);
+            return loco.EnumerateCoupled(rear).TakeWhile(c => c != loco).All(c => c.CarType.IsLocomotive || c.CarType.IsTender);
+        }
+
+        // Plans a single Railroader posed waypoint so Auto Engineer routes smoothly through the local
+        // wye or turning loop without intermediate stops or premature `via` braking. Prefers returning
+        // straight onto `here`'s departing platform spot when turning before boarding, else exits past
+        // the wye/loop facing `next`. Rejects distant detours beyond `maxDist` so StartTurn falls back.
+        private static bool TryPosedWholeTurn(BaseLocomotive loco, Plan plan, PassengerStop here, PassengerStop next,
+            Wye wye, float length, bool frontEnd, Vector3 toward, out string step, out OrderWaypoint order)
+        {
+            step = null;
+            order = default;
+            try
+            {
+                Graph graph = Graph.Shared;
+                float approach = Fuel.Flat(graph.GetPosition(loco.LocationF), wye.Center);
+                float expected = 2f * approach + (wye.Loop != null ? Mathf.Max(wye.Size, wye.LoopLength) : wye.Size + 2f * length);
+                float maxDist = Mathf.Max(4500f, expected + 2500f);
+
+                ConsistEnd front = PosedWaypoint.FrontEnd(loco);
+                ConsistEnd wantEnd = frontEnd ? front : (front == ConsistEnd.A ? ConsistEnd.B : ConsistEnd.A);
+                WaypointEnd arrivingEnd = PosedWaypoint.ToWaypointEnd(wantEnd);
+
+                var candidates = new List<(Location mark, BodyToward body, List<JunctionTurn> turns, string note, string label)>();
+                if (plan.TurnBeforeBoard && here != null && frontEnd
+                    && Platforms.TryDepartingSpot(here, next, loco, plan.PreferSidings, plan.TrackFor(here.identifier),
+                        front, out Location platMark, out BodyToward platBody, out bool platSiding, out List<JunctionTurn> platTurns))
+                {
+                    candidates.Add((platMark, platBody, platTurns,
+                        $"Turning the train at {wye.Name}{(platSiding ? " (to siding)" : "")}", "platform"));
+                }
+
+                if (length <= wye.TailRoom)
+                {
+                    Location outA = Wyes.AlongRoute(graph, wye.MainA, wye.MainAOut, length + Wyes.Clearance);
+                    Location outB = Wyes.AlongRoute(graph, wye.MainB, wye.MainBOut, length + Wyes.Clearance);
+                    Location exit = Fuel.Flat(graph.GetPosition(outA), toward) < Fuel.Flat(graph.GetPosition(outB), toward) ? outA : outB;
+                    BodyToward exitBody = WaypointPose.ToBodyToward(exit.end);
+                    List<JunctionTurn> exitTurns = Platforms.BuildBodyTurns(graph, exit, exitBody, length, null);
+                    candidates.Add((exit, exitBody, exitTurns, $"Turning the train on the wye at {wye.Name}", "wye exit"));
+                }
+                else if (wye.Loop != null)
+                {
+                    Location exit = Wyes.AlongRoute(graph, wye.LoopEnd, wye.LoopExit, length + Wyes.Clearance);
+                    BodyToward exitBody = WaypointPose.ToBodyToward(exit.end);
+                    List<JunctionTurn> exitTurns = Platforms.BuildBodyTurns(graph, exit, exitBody, length, null);
+                    candidates.Add((exit, exitBody, exitTurns, $"Turning the train round the loop at {wye.Name}", "loop exit"));
+                }
+
+                foreach (var c in candidates)
+                {
+                    if (PlanPose(loco, c.mark, arrivingEnd, c.body, c.turns, out OrderWaypoint planned, out float dist, out string msg))
+                    {
+                        if (dist <= maxDist)
+                        {
+                            Journal.Info($"Conductor: {loco.DisplayName} posed turn planned via {c.label} ({dist:0} m <= {maxDist:0} m): {planned}");
+                            step = Turns.Pose(c.mark, frontEnd, c.body, c.note);
+                            order = planned;
+                            return true;
+                        }
+                        Journal.Info($"Conductor: {loco.DisplayName} posed turn via {c.label} rejected: route too long ({dist:0} m > {maxDist:0} m).");
+                    }
+                    else
+                    {
+                        Journal.Info($"Conductor: {loco.DisplayName} posed turn via {c.label} unavailable: {msg}");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Journal.Warning($"Conductor: {loco.DisplayName} posed turn planning failed: {ex.Message}");
+            }
+            return false;
+        }
+
+        // Plans a posed OrderWaypoint with `preferredTurns` tried first (keeping the trailing consist
+        // on the platform/main line even if a switch behind is currently lined to a spur), falling
+        // back to Railroader's default PosedWaypoint.Plan.
+        private static bool PlanPose(BaseLocomotive loco, Location mark, WaypointEnd arrivingEnd, BodyToward bodyToward,
+            List<JunctionTurn> preferredTurns, out OrderWaypoint order, out float routeDistance, out string message)
+        {
+            order = default;
+            routeDistance = 0f;
+            message = null;
+            LogRouteRefusals.Suppress = true;
+            try
+            {
+                Graph graph = Graph.Shared;
+                List<Car> cars = loco.EnumerateCoupled().ToList();
+                float length = AutoEngineerPlanner.CalculateTotalLength(cars);
+                bool forward = new AutoEngineerPersistence(loco.KeyValueObject).Orders.Forward;
+                if (preferredTurns != null && preferredTurns.Count > 0)
+                {
+                    Location start = WaypointPose.IntoBody(mark, bodyToward);
+                    var recorded = new List<JunctionTurn>();
+                    PlacementResult placement = TrackPlacement.Walk(graph, start, length, preferredTurns, null, recorded);
+                    if (placement.IsComplete)
+                    {
+                        OrderWaypoint candidate = PosedWaypoint.FromPlacement(mark, arrivingEnd, bodyToward, placement, recorded);
+                        if (AutoEngineerPlanner.TryPlanRoute(loco, cars, length, forward, candidate, graph,
+                                out _, out _, out message, out routeDistance, out _))
+                        {
+                            order = candidate;
+                            return true;
+                        }
+                    }
+                }
+                PlacementPlan pp = PosedWaypoint.Plan(loco, graph, mark, null, arrivingEnd, bodyToward, preferredTurns);
+                message = pp.Message;
+                routeDistance = pp.RouteDistance;
+                if (pp.IsPlanned && pp.Waypoint.HasValue)
+                {
+                    order = pp.Waypoint.Value;
+                    return true;
+                }
+                return false;
+            }
+            finally
+            {
+                LogRouteRefusals.Suppress = false;
+            }
         }
 
         // Through switches, into wye tails and up to coaches at yard speed.
@@ -1497,7 +1650,7 @@ namespace Conductor
         // it, the next move is given and the train runs straight on.
         private const float ViaReach = 30f;
 
-        private static bool IsMove(string step) => StepKind(step) == "go" || StepKind(step) == "via" || StepKind(step) == "couple";
+        private static bool IsMove(string step) => StepKind(step) == "go" || StepKind(step) == "via" || StepKind(step) == "couple" || StepKind(step) == "pose";
 
         private static bool NearVia(BaseLocomotive loco, string step)
         {
@@ -1526,7 +1679,7 @@ namespace Conductor
             }
             // Something moved into the way after the move began: the Auto Engineer would go round by
             // reversing (through the wye's tail, say), which spoils the turn. Stop and wait instead.
-            if (current < steps.Length && IsMove(steps[current]) && ae.Orders.Waypoint.HasValue && now - plan.TurnChecked >= TurnRecheck)
+            if (current < steps.Length && IsMove(steps[current]) && StepKind(steps[current]) != "pose" && ae.Orders.Waypoint.HasValue && now - plan.TurnChecked >= TurnRecheck)
             {
                 plan.TurnChecked = now;
                 if (!StraightRoute(loco, steps[current], out string why))
@@ -1612,14 +1765,53 @@ namespace Conductor
 
         private static string StepKind(string step) => step.IndexOf(Turns.Sep) < 0 ? (step == "replan" || step == "again" ? step : "go") : step.Substring(0, step.IndexOf(Turns.Sep));
 
-        // Starts a turn step: a move, a coupling, a cut, or brakes off.
-        private static void IssueStep(BaseLocomotive loco, Plan plan, string step)
+        // Starts a turn step: a move, a posed turn, a coupling, a cut, or brakes off.
+        private static void IssueStep(BaseLocomotive loco, Plan plan, string step, OrderWaypoint? preplanned = null)
         {
             plan.Since = TimeWeather.Now.TotalSeconds;
             string[] p = step.Split(Turns.Sep);
-            if (IsMove(step) && !StraightRoute(loco, step, out string why))
+            string kind = StepKind(step);
+            if (IsMove(step) && kind != "pose" && !StraightRoute(loco, step, out string why))
             {
                 Hold(loco, plan, why);
+                return;
+            }
+            if (kind == "pose")
+            {
+                OrderWaypoint poseOrder;
+                if (preplanned.HasValue)
+                {
+                    poseOrder = preplanned.Value;
+                }
+                else
+                {
+                    Location mark = Graph.Shared.ResolveLocationString(p[1]);
+                    ConsistEnd front = PosedWaypoint.FrontEnd(loco);
+                    ConsistEnd wantEnd = p[2] == "R" ? (front == ConsistEnd.A ? ConsistEnd.B : ConsistEnd.A) : front;
+                    WaypointEnd arrivingEnd = PosedWaypoint.ToWaypointEnd(wantEnd);
+                    BodyToward bodyToward = p[3] == "A" ? BodyToward.SegmentEndA : BodyToward.SegmentEndB;
+                    float length = AutoEngineerPlanner.CalculateTotalLength(loco.EnumerateCoupled().ToList());
+                    List<JunctionTurn> preferred = Platforms.BuildBodyTurns(Graph.Shared, mark, bodyToward, length, null);
+                    if (!PlanPose(loco, mark, arrivingEnd, bodyToward, preferred, out poseOrder, out _, out string msg))
+                    {
+                        if (msg != null && msg.IndexOf("Already positioned", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            plan.TurnHold = false;
+                            Journal.Info($"Conductor: {loco.DisplayName} already positioned at posed turn target {p[1]}; finishing turn.");
+                            return;
+                        }
+                        Hold(loco, plan, string.IsNullOrEmpty(msg) ? "there's no way through." : msg.Replace(loco.DisplayName, "").Trim());
+                        return;
+                    }
+                }
+                if (plan.TurnHold)
+                    Journal.Info($"Conductor: {loco.DisplayName} way is clear again.");
+                plan.TurnHold = false;
+                plan.TurnChecked = plan.Since;
+                Journal.Info($"Conductor: {loco.DisplayName} turn step {plan.TurnStep + 1} of {plan.TurnMoves.Length}: {step}");
+                Order(loco, plan, poseOrder, MoveMph(plan));
+                if (p.Length > 4)
+                    plan.Status = p[4];
                 return;
             }
             if (plan.TurnHold)
@@ -1628,7 +1820,7 @@ namespace Conductor
             plan.TurnChecked = plan.Since;
             Journal.Info($"Conductor: {loco.DisplayName} turn step {plan.TurnStep + 1} of {plan.TurnMoves.Length}: {step}");
             var ae = new AutoEngineerOrdersHelper(loco, new AutoEngineerPersistence(loco.KeyValueObject));
-            switch (StepKind(step))
+            switch (kind)
             {
                 case "go":
                 case "via":
@@ -1789,6 +1981,30 @@ namespace Conductor
                 case "cut":
                     // Give the Auto Engineer a moment to see the shorter train.
                     return TimeWeather.Now.TotalSeconds - plan.Since < 3 ? "" : null;
+                case "pose":
+                    try
+                    {
+                        Graph graph = Graph.Shared;
+                        Vector3 targetPos = graph.GetPosition(graph.ResolveLocationString(p[1]));
+                        ConsistEnd front = PosedWaypoint.FrontEnd(loco);
+                        ConsistEnd wantEnd = p[2] == "R" ? (front == ConsistEnd.A ? ConsistEnd.B : ConsistEnd.A) : front;
+                        Car.LogicalEnd logEnd = wantEnd == ConsistEnd.A ? Car.LogicalEnd.A : Car.LogicalEnd.B;
+                        Car leadCar = loco.EnumerateCoupled(logEnd).First();
+                        Vector3 leadPos = graph.GetPosition(leadCar.LocationFor(logEnd));
+                        if (Fuel.Flat(leadPos, targetPos) < 8f)
+                            return null;
+                        Journal.Warning($"Conductor: {loco.DisplayName} posed turn stopped {Fuel.Flat(leadPos, targetPos):0.0} m short of {p[1]} (try {plan.Tries + 1}).");
+                        if (++plan.Tries <= 2)
+                        {
+                            IssueStep(loco, plan, step);
+                            return "";
+                        }
+                        return "couldn't finish turning on the wye. Check the switches and track ahead.";
+                    }
+                    catch (Exception)
+                    {
+                        return null;
+                    }
                 default:
                     return null;
             }
