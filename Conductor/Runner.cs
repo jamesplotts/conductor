@@ -107,11 +107,18 @@ namespace Conductor
                 var plan = new Plan(loco);
                 if (plan.Running)
                 {
-                    Tick(loco, plan);
-                    if (plan.Running)
-                        RunClock.Observe(loco, plan);
-                    else
-                        RunClock.Forget(loco);
+                    try
+                    {
+                        Tick(loco, plan);
+                        if (plan.Running)
+                            RunClock.Observe(loco, plan);
+                        else
+                            RunClock.Forget(loco);
+                    }
+                    catch (Exception ex)
+                    {
+                        Journal.Error($"Conductor ({loco.DisplayName}): " + ex);
+                    }
                 }
             }
         }
@@ -1148,7 +1155,10 @@ namespace Conductor
                 return false;
             }
             var otherPlan = new Plan(other);
-            if (otherPlan.OpposeId != loco.id || !otherPlan.Running || !otherPlan.Enabled || otherPlan.Timetable
+            // Keep waiting if the partner is only temporarily disabled/held while still Running (e.g.
+            // the player paused it briefly to clear a switch); release if it is Stopped, unpaired,
+            // switched to Timetable Mode, or laying up for the night.
+            if (otherPlan.OpposeId != loco.id || !otherPlan.Running || otherPlan.Timetable
                 || otherPlan.Phase == Phase.Layover || otherPlan.LayingUp)
             {
                 if (plan.OpposeReady)
@@ -1234,6 +1244,24 @@ namespace Conductor
             return ourDir > 0 ? otherRoute[otherRoute.Count - 1] : otherRoute[0];
         }
 
+        // Another Conductor locomotive currently turning on the wye at this station (or returning to the
+        // platform right after turning), so two trains never enter the same wye at the same time.
+        private static BaseLocomotive OtherTurningAt(BaseLocomotive loco, string stopId)
+        {
+            if (string.IsNullOrEmpty(stopId) || TrainController.Shared == null)
+                return null;
+            foreach (BaseLocomotive other in TrainController.Shared.Cars.OfType<BaseLocomotive>())
+            {
+                if (other == loco || other.IsInBardo)
+                    continue;
+                var p = new Plan(other);
+                if (p.Running && p.Enabled && p.Station == stopId
+                    && (p.Phase == Phase.Turning || (p.Phase == Phase.ToStation && p.TurnBeforeBoard)))
+                    return other;
+            }
+            return null;
+        }
+
         // After unloading at an end station, turn empty before pulling back in to board.
         private void TryTurnBeforeBoard(BaseLocomotive loco, Plan plan, List<Station> route)
         {
@@ -1243,6 +1271,13 @@ namespace Conductor
             {
                 plan.TurnBeforeBoard = false;
                 plan.Turned = true;
+                return;
+            }
+            // Don't send a second Conductor train onto the same station's wye while another is already turning there.
+            BaseLocomotive turningHere = OtherTurningAt(loco, here.identifier);
+            if (turningHere != null)
+            {
+                plan.Status = $"At {here.DisplayName}: waiting for {turningHere.DisplayName} to finish turning";
                 return;
             }
             plan.Turned = true;
@@ -1293,6 +1328,12 @@ namespace Conductor
             bool pushingNow = plan.TurnOnWyes && IsPushing(loco, next);
             if (plan.TurnOnWyes && ((!plan.Turned && (atEnd || plan.TurnPending)) || pushingNow))
             {
+                BaseLocomotive turningHere = OtherTurningAt(loco, plan.Station);
+                if (turningHere != null)
+                {
+                    plan.Status = $"At {here}: waiting for {turningHere.DisplayName} to finish turning";
+                    return;
+                }
                 bool wasPending = plan.TurnPending;
                 plan.Turned = true;
                 string note = StartTurn(loco, plan, next, out bool noWyeHere, out bool pushing);
@@ -1801,6 +1842,28 @@ namespace Conductor
             {
                 plan.Status = $"Laid up {plan.ParkedAt} until {until ?? Layover.Clock(plan.ResumeMinutes)}";
                 return;
+            }
+            // If both opposing trains wound up laid up at the same end station (e.g. both at Dillsboro
+            // for Sylva), stagger morning wakeup so the first train pulls into the station, turns, and
+            // departs before the second train enters — keeping them separated at opposite ends.
+            if (!plan.Timetable && !string.IsNullOrEmpty(plan.OpposeId))
+            {
+                BaseLocomotive other = FindLocomotive(plan.OpposeId);
+                if (other != null && other != loco)
+                {
+                    var otherPlan = new Plan(other);
+                    if (otherPlan.Running && otherPlan.OpposeId == loco.id && !otherPlan.Timetable
+                        && otherPlan.Station == plan.Station && !string.IsNullOrEmpty(plan.Station))
+                    {
+                        bool otherGoesFirst = otherPlan.Phase != Phase.Layover
+                            || string.CompareOrdinal(other.id, loco.id) < 0;
+                        if (otherGoesFirst)
+                        {
+                            plan.Status = $"Laid up {plan.ParkedAt}: waiting for {other.DisplayName} to clear {Name(route, plan.Station)}";
+                            return;
+                        }
+                    }
+                }
             }
             plan.LayingUp = false;
             plan.ParkedUp = false;

@@ -154,8 +154,9 @@ namespace Conductor
                     var standing = new HashSet<TrackSegment>(train.SelectMany(c => new[] { c.LocationF.segment, c.LocationR.segment }));
                     bool theyGoRound = here.Around.Any(a => theirSegments.ContainsKey(a.segment));
                     bool theyHitUs = standing.Any(theirSegments.ContainsKey);
-                    var siding = new HashSet<TrackSegment>(here.Track);
-                    siding.UnionWith(standing);
+                    var siding = new HashSet<TrackSegment>(standing);
+                    if (here.Track != null)
+                        siding.UnionWith(here.Track);
                     siding.UnionWith(here.Around.Select(a => a.segment));
                     if (theyGoRound && !theyHitUs)
                         return new Meet { Other = other, Spot = null, Siding = siding, Where = Near(here.Center), OnSiding = true };
@@ -168,7 +169,8 @@ namespace Conductor
                     {
                         bool theyInLoop = theirCars != null && theirCars.Any(c => siding.Contains(c.LocationF.segment) || siding.Contains(c.LocationR.segment));
                         float theirsAt = siding.Where(theirSegments.ContainsKey).Select(s => theirSegments[s]).DefaultIfEmpty(0f).Min();
-                        float moveOverTime = (here.TrackLength * 0.5f + length * 2f) / 5f + Margin;
+                        float loopLen = here.TrackLength > 0f ? here.TrackLength : here.AroundLength;
+                        float moveOverTime = (loopLen * 0.5f + length * 2f) / 5f + Margin;
                         bool aroundClear = !OccupiedTrack(here.Around.Select(a => a.segment), mine);
                         if (room >= length && !theyInLoop && aroundClear && theirsAt / theirSpeed > moveOverTime)
                         {

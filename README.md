@@ -44,6 +44,13 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.27 (2026-12-26)
+- **Fixed `ArgumentNullException` crash in `Meets.Choose`:** `Turns.StandingIn` returned a loop without `Track` populated, causing `Meets.Choose` to throw every 5 seconds when a train was stopped in a passing siding facing an oncoming train (which could abort `TickAll` for other trains). Populated `Track`/`TrackLength` in `Turns.StandingIn`, null-guarded `Meets.Choose`, and isolated each locomotive's `Tick` in `TickAll`.
+- **Stronger Oppose Train separation & wye serialization:**
+  - Staggered morning wakeup in `LaidUp`: if two opposing trains ever laid up for the same end station, the second stays parked until the first has entered, turned, boarded, and departed that station, automatically restoring opposite-end operation.
+  - Temporarily disabling a running opposing train (unticking **Enabled** to fix a switch) no longer makes its partner immediately bolt in the same direction; stopping, unpairing, switching to Timetable Mode, or laying up still releases it.
+  - Prevented two Conductor trains from entering the same station's wye simultaneously (`waiting for <other> to finish turning`).
+
 ### 0.2.26 (2026-12-23)
 - **Higher Turn Speed choices:** expanded the **Turn Speed** dropdown from `10–20 mph` up to `45 mph` (`10, 15, 20, 25, 30, 35, 40, 45 mph`) for long wye tails and turning loops (still capped by the train's main **Speed** and track speed limits; coupling stays at 10 mph).
 - **No pointless station trip when starting during a layup window:** clicking **Start** in Timetable Mode or shuttle mode when **Lay Up Overnight** already applies and no passengers are aboard (such as after the last service of the day) now keeps the train parked if it's already standing on a repair track, or sends it straight to park instead of driving to the station and immediately turning around back to the repair track.

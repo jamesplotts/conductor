@@ -366,7 +366,11 @@ namespace Conductor
                 exclude.UnionWith(pair.y.Walked);
                 Loop loop = Close(graph, pair.x.Node, pair.x.Arrived, pair.y.Node, pair.y.Arrived, exclude);
                 if (loop != null)
+                {
+                    loop.Track = exclude;
+                    loop.TrackLength = loop.AroundLength;
                     return loop;
+                }
             }
             return null;
         }
