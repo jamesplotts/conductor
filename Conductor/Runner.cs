@@ -52,8 +52,15 @@ namespace Conductor
         private const float MeetCloser = 30f;
         // A train given up on isn't waited for again for this long, in game seconds.
         private const double MeetSkip = 15 * 60;
+        // What to do once refueling finishes: continue mid-run, return to an end station to board,
+        // or head to overnight layup parking.
+        private const int FuelPurposeMidRun = 0, FuelPurposeEndOfLine = 1, FuelPurposeBeforeLayup = 2;
+        // How often a waiting meet checks whether the line ahead has cleared, in real seconds.
+        private const float MeetCheckEvery = 2f;
         private readonly Dictionary<string, (string other, double until)> _meetSkip = new Dictionary<string, (string, double)>();
         private readonly Dictionary<string, (float gap, double at)> _meetGap = new Dictionary<string, (float, double)>();
+        private readonly Dictionary<string, float> _meetCheck = new Dictionary<string, float>();
+        private readonly Dictionary<string, double> _meetBlocked = new Dictionary<string, double>();
 
         public static void Install()
         {
@@ -75,6 +82,8 @@ namespace Conductor
         {
             _instance?._filling.Clear();
             _instance?._lookedAhead.Clear();
+            _instance?._meetCheck.Clear();
+            _instance?._meetBlocked.Clear();
         }
 
         private void Start() => StartCoroutine(Loop());
@@ -154,7 +163,9 @@ namespace Conductor
             plan.Held = false;
             plan.Tries = 0;
             plan.Loader = "";
+            plan.FuelPurpose = FuelPurposeMidRun;
             plan.TurnBeforeBoard = false;
+            plan.RefuelBeforeBoard = false;
             plan.OpposeReady = false;
             plan.OpposeClearedAt = "";
             WaypointQueueGuard.Setup(Patcher.Harmony);
@@ -228,7 +239,9 @@ namespace Conductor
             plan.Held = false;
             plan.Tries = 0;
             plan.Loader = "";
+            plan.FuelPurpose = FuelPurposeMidRun;
             plan.TurnBeforeBoard = false;
+            plan.RefuelBeforeBoard = false;
             plan.OpposeReady = false;
             plan.OpposeClearedAt = "";
             WaypointQueueGuard.Setup(Patcher.Harmony);
@@ -284,6 +297,8 @@ namespace Conductor
             var plan = new Plan(loco);
             plan.TurnHold = false;
             plan.TurnBeforeBoard = false;
+            plan.RefuelBeforeBoard = false;
+            plan.FuelPurpose = FuelPurposeMidRun;
             plan.OpposeReady = false;
             plan.OpposeClearedAt = "";
             if (plan.Phase == Phase.Fueling)
@@ -343,7 +358,7 @@ namespace Conductor
                 case Phase.Fueling:
                     CarLoadTargetLoader loader = Fuel.Find(plan.Loader);
                     if (loader == null)
-                        Head(loco, plan, NextFromHere(loco, plan, route));
+                        AfterFuel(loco, plan, route);
                     else if (Fuel.LinedUp(loco, loader) && Fuel.SetLoading(loader, true))
                         plan.Phase = Phase.Fueling;
                     else
@@ -358,6 +373,7 @@ namespace Conductor
                     if (wasAt == null || !AtStation(loco, wasAt))
                     {
                         plan.TurnBeforeBoard = false;
+                        plan.RefuelBeforeBoard = false;
                         HeadFromHere(loco, plan, route);
                     }
                     break;
@@ -500,7 +516,7 @@ namespace Conductor
                     if (loader != null)
                         SendToFuel(loco, plan, loader);
                     else
-                        Head(loco, plan, StationStop(plan) ?? NextFromHere(loco, plan, route));
+                        AfterFuel(loco, plan, route);
                     break;
                 case Phase.Meeting:
                     if (!plan.MeetWaiting && plan.MeetSpot.Length > 0 && !loco.IsStopped(2f))
@@ -582,9 +598,10 @@ namespace Conductor
                     plan.Direction = -plan.Direction;
                     plan.OpposeReady = false;
                     plan.OpposeClearedAt = "";
-                    if (plan.TurnBeforeBoard)
+                    if (plan.TurnBeforeBoard || plan.RefuelBeforeBoard)
                     {
                         plan.TurnBeforeBoard = false;
+                        plan.RefuelBeforeBoard = false;
                         SetDestinations(loco, Ahead(plan, route, plan.Station));
                     }
                     Journal.Info($"Conductor: {loco.DisplayName} Turn Back: it'll leave {Name(route, plan.Station)} toward {End(route, plan.Direction)}.");
@@ -623,7 +640,9 @@ namespace Conductor
             plan.MeetSpot = "";
             plan.MeetWaiting = false;
             plan.Loader = "";
+            plan.FuelPurpose = FuelPurposeMidRun;
             plan.TurnBeforeBoard = false;
+            plan.RefuelBeforeBoard = false;
             plan.OpposeReady = false;
             plan.OpposeClearedAt = "";
             Journal.Info($"Conductor: {loco.DisplayName} Turn Back: heading back to {target.DisplayName}, then on toward {End(route, plan.Direction)}.");
@@ -744,6 +763,7 @@ namespace Conductor
             {
                 // The station was unpicked on the way: go on to the next one.
                 plan.TurnBeforeBoard = false;
+                plan.RefuelBeforeBoard = false;
                 Head(loco, plan, Next(plan, route, plan.Station));
                 return;
             }
@@ -806,18 +826,21 @@ namespace Conductor
         private static void Arrive(BaseLocomotive loco, Plan plan, PassengerStop stop)
         {
             bool returnedFromTurn = plan.TurnBeforeBoard && plan.Station == stop.identifier;
+            bool returnedFromRefuel = plan.RefuelBeforeBoard && plan.Station == stop.identifier;
+            bool returnedFromEndService = returnedFromTurn || returnedFromRefuel;
             plan.Phase = Phase.AtStation;
             plan.Station = stop.identifier;
             plan.Since = TimeWeather.Now.TotalSeconds;
             plan.Tries = 0;
             plan.TurnBeforeBoard = false;
+            plan.RefuelBeforeBoard = false;
             plan.Turned = returnedFromTurn;
             plan.Parked = false;
             plan.OpposeReady = false;
             plan.OpposeClearedAt = "";
             if (plan.Timetable)
             {
-                ArriveTimetable(loco, plan, stop, returnedFromTurn);
+                ArriveTimetable(loco, plan, stop, returnedFromTurn, returnedFromRefuel);
                 return;
             }
             List<Station> route = Route(plan);
@@ -829,6 +852,13 @@ namespace Conductor
                 plan.Direction = -1;
             // The last run's done: at an end of the line after the cutoff, everyone off and nobody on.
             plan.LayingUp = plan.LayUp && (i == 0 || i == route.Count - 1) && Layover.IsNight(plan);
+            if (!returnedFromEndService && NeedsEndRefuel(loco, plan, stop, route))
+            {
+                plan.RefuelBeforeBoard = true;
+                SetDestinations(loco, new List<string>());
+                plan.Status = $"At {stop.DisplayName}: unloading before refueling";
+                return;
+            }
             if (!returnedFromTurn && NeedsEndTurn(loco, plan, stop, route))
             {
                 plan.TurnBeforeBoard = true;
@@ -848,12 +878,13 @@ namespace Conductor
 
         // Timetable mode: at the last stop of a train, take up the next ticked train that leaves from
         // here; board passengers for the stations still ahead on the train being run.
-        private static void ArriveTimetable(BaseLocomotive loco, Plan plan, PassengerStop stop, bool returnedFromTurn)
+        private static void ArriveTimetable(BaseLocomotive loco, Plan plan, PassengerStop stop, bool returnedFromTurn, bool returnedFromRefuel)
         {
+            bool returnedFromEndService = returnedFromTurn || returnedFromRefuel;
             plan.Direction = 1;
             List<Station> route = Route(plan);
             int i = route.FindIndex(s => s.Id == stop.identifier);
-            if (!returnedFromTurn && (i < 0 || i == route.Count - 1))
+            if (!returnedFromEndService && (i < 0 || i == route.Count - 1))
             {
                 double after = NextAfter(plan, stop.identifier);
                 TT.Train next = Timetables.NextFrom(plan, stop.identifier, after, plan.TimetableTrain);
@@ -876,6 +907,13 @@ namespace Conductor
             plan.LayingUp = plan.LayUp && i == 0 && dep.HasValue
                 && dep.Value - now > TimetableLayUpGap
                 && TimetableWake(plan, dep.Value, now) - now > TimetableComeBack;
+            if (!returnedFromEndService && more && NeedsEndRefuel(loco, plan, stop, route))
+            {
+                plan.RefuelBeforeBoard = true;
+                SetDestinations(loco, new List<string>());
+                plan.Status = $"At {stop.DisplayName}: unloading before refueling";
+                return;
+            }
             if (!returnedFromTurn && more && NeedsEndTurn(loco, plan, stop, route))
             {
                 plan.TurnBeforeBoard = true;
@@ -885,6 +923,19 @@ namespace Conductor
             }
             SetDestinations(loco, plan.LayingUp || !more ? new List<string>() : route.Skip(i + 1).Select(s => s.Id).ToList());
             plan.Status = $"At {stop.DisplayName}";
+        }
+
+        // Whether arriving at an end station should unload first and top up fuel/water while empty
+        // before turning and boarding for the return run.
+        private static bool NeedsEndRefuel(BaseLocomotive loco, Plan plan, PassengerStop stop, List<Station> route)
+        {
+            if (plan.RefuelAtEndBelow <= 0 || plan.LayingUp)
+                return false;
+            int i = route.FindIndex(s => s.Id == stop.identifier);
+            bool atEnd = plan.Timetable ? i == 0 : (i == 0 || i == route.Count - 1);
+            if (!atEnd)
+                return false;
+            return FuelNeeded(loco, plan, null, plan.RefuelAtEndBelow / 100f) != null;
         }
 
         // Whether arriving at an end station should unload first, turn empty on its wye/loop, and pull
@@ -985,6 +1036,32 @@ namespace Conductor
                 if (waited < Math.Max(MinDwell, plan.MinStopSeconds) || aboard > 0)
                     return;
                 StartLayover(loco, plan, stop);
+                return;
+            }
+            if (plan.RefuelBeforeBoard)
+            {
+                plan.Status = getting > 0
+                    ? $"At {stop.DisplayName}: {getting.Pluralize("passenger")} getting off before refueling"
+                    : $"At {stop.DisplayName}: heading to refuel before boarding";
+                if (waited < MinDwell || getting > 0)
+                    return;
+                CarLoadTargetLoader fuel = FuelNeeded(loco, plan, null, plan.RefuelAtEndBelow / 100f);
+                if (fuel != null)
+                {
+                    plan.FuelPurpose = FuelPurposeEndOfLine;
+                    GoFuel(loco, plan, fuel, plan.RefuelAtEndBelow);
+                    return;
+                }
+                plan.RefuelBeforeBoard = false;
+                if (NeedsEndTurn(loco, plan, stop, route))
+                {
+                    plan.TurnBeforeBoard = true;
+                    TryTurnBeforeBoard(loco, plan, route);
+                    return;
+                }
+                plan.Since = TimeWeather.Now.TotalSeconds;
+                SetDestinations(loco, Ahead(plan, route, stop.identifier));
+                plan.Status = $"At {stop.DisplayName}";
                 return;
             }
             if (plan.TurnBeforeBoard)
@@ -1209,7 +1286,8 @@ namespace Conductor
                 // clear our end and oppose it rather than deadlocking at the platform.
                 bool otherAtFarEnd = !string.IsNullOrEmpty(farEndId) && otherPlan.Station == farEndId
                     && (otherPlan.Phase == Phase.AtStation || otherPlan.Phase == Phase.Turning
-                        || (otherPlan.Phase == Phase.ToStation && otherPlan.TurnBeforeBoard));
+                        || otherPlan.Phase == Phase.ToFuel || otherPlan.Phase == Phase.Fueling
+                        || (otherPlan.Phase == Phase.ToStation && (otherPlan.TurnBeforeBoard || otherPlan.RefuelBeforeBoard)));
                 bool otherHeadingToUs = otherPlan.Direction != plan.Direction && !otherAtFarEnd;
                 bool otherForOurEnd = otherPlan.Station == stop.identifier;
                 if (otherHeadingToUs || otherForOurEnd)
@@ -1265,7 +1343,7 @@ namespace Conductor
         }
 
         // After unloading at an end station, turn empty before pulling back in to board.
-        private void TryTurnBeforeBoard(BaseLocomotive loco, Plan plan, List<Station> route)
+        private static void TryTurnBeforeBoard(BaseLocomotive loco, Plan plan, List<Station> route)
         {
             PassengerStop here = route.FirstOrDefault(s => s.Id == plan.Station)?.Stop;
             PassengerStop next = Next(plan, route, plan.Station);
@@ -1372,6 +1450,7 @@ namespace Conductor
             if (fuel != null)
             {
                 plan.Station = next.identifier;
+                plan.FuelPurpose = FuelPurposeMidRun;
                 GoFuel(loco, plan, fuel);
                 return;
             }
@@ -2051,8 +2130,23 @@ namespace Conductor
         }
 
         // Off to park for the night, or staying put at the station.
-        private static void StartLayover(BaseLocomotive loco, Plan plan, PassengerStop stop)
+        private static void StartLayover(BaseLocomotive loco, Plan plan, PassengerStop stop, bool skipRefuel = false)
         {
+            if (!skipRefuel && plan.RefuelBeforeLayup && stop != null)
+            {
+                CarLoadTargetLoader fuel = FuelNeeded(loco, plan, null, 0.95f);
+                if (fuel != null)
+                {
+                    plan.Station = stop.identifier;
+                    plan.LayingUp = true;
+                    plan.OpposeReady = false;
+                    plan.OpposeClearedAt = "";
+                    plan.FuelPurpose = FuelPurposeBeforeLayup;
+                    Journal.Info($"Conductor: {loco.DisplayName} topping up fuel before laying up for the night.");
+                    GoFuel(loco, plan, fuel, 95);
+                    return;
+                }
+            }
             plan.Phase = Phase.Layover;
             plan.ParkedUp = false;
             plan.OpposeReady = false;
@@ -2191,7 +2285,7 @@ namespace Conductor
             return true;
         }
 
-        // Into the siding, then waiting until the other train has gone by.
+        // Into the siding, then waiting until the line ahead is clear of the other train.
         private void Meeting(BaseLocomotive loco, Plan plan, AutoEngineerOrdersHelper ae, List<Station> route)
         {
             TrainController.Shared.TryGetCarForId(plan.MeetWith, out Car found);
@@ -2205,30 +2299,74 @@ namespace Conductor
                 plan.Since = TimeWeather.Now.TotalSeconds;
             }
             if (plan.MeetWaiting)
-                plan.Status = $"Waiting for {(other != null ? other.DisplayName : "a train")} to pass";
-            bool passed = Meets.Passed(other, siding);
+                plan.Status = $"Waiting for {(other != null ? other.DisplayName : "a train")} to clear the line";
+            bool clear = other == null || other.IsInBardo;
+            if (!clear)
+            {
+                float realNow = Time.realtimeSinceStartup;
+                if (!_meetCheck.TryGetValue(loco.id, out float lastCheck) || realNow - lastCheck >= MeetCheckEvery)
+                {
+                    _meetCheck[loco.id] = realNow;
+                    Station dest = route.FirstOrDefault(s => s.Id == plan.Station);
+                    PassengerStop destStop = dest != null ? dest.Stop : StationStop(plan);
+                    Location? targetSpot = destStop != null ? Platform(destStop, loco) : null;
+                    clear = Meets.LineClearAhead(loco, other, targetSpot, siding);
+                }
+            }
             double now = TimeWeather.Now.TotalSeconds;
+            // If blocked on the way to the meet siding (e.g. the oncoming train beat us past the
+            // siding switch and is now nose-to-nose with us), abort this unreachable meet siding
+            // so LookAhead immediately re-evaluates and backs the nearer train into a siding behind.
+            if (!plan.MeetWaiting && ae.Orders.Waypoint.HasValue && loco.IsStopped(2f) && !Meets.HasRoute(loco))
+            {
+                if (!_meetBlocked.TryGetValue(loco.id, out double blockedAt))
+                    _meetBlocked[loco.id] = blockedAt = now;
+                if (now - blockedAt > 10.0)
+                {
+                    _meetBlocked.Remove(loco.id);
+                    _meetGap.Remove(loco.id);
+                    _meetCheck.Remove(loco.id);
+                    Journal.Info($"Conductor: {loco.DisplayName} blocked on the way to its meet siding for {(other != null ? other.DisplayName : "a train")}; re-evaluating meet.");
+                    plan.MeetWith = "";
+                    plan.MeetSiding = "";
+                    plan.MeetSpot = "";
+                    plan.MeetWaiting = false;
+                    plan.Phase = Phase.ToStation;
+                    _lookedAhead.Remove(loco.id);
+                    Station st = route.FirstOrDefault(s => s.Id == plan.Station);
+                    Head(loco, plan, st != null ? st.Stop : Next(plan, route, plan.Station));
+                    return;
+                }
+            }
+            else
+            {
+                _meetBlocked.Remove(loco.id);
+            }
             bool tired = plan.MeetWaiting && now - plan.Since > MeetPatience;
             // A train that isn't getting any closer (switching a yard, say, or parked) isn't coming.
             bool stalled = false;
-            if (plan.MeetWaiting && other != null && !passed)
+            if (plan.MeetWaiting && other != null && !clear)
             {
                 float gap = Fuel.Flat(Graph.Shared.GetPosition(loco.LocationF), Graph.Shared.GetPosition(other.LocationF));
                 if (!_meetGap.TryGetValue(loco.id, out (float gap, double at) best) || gap < best.gap - MeetCloser)
                     _meetGap[loco.id] = best = (gap, now);
                 stalled = now - best.at > MeetStall;
             }
-            if (!passed && !tired && !stalled)
+            if (!clear && !tired && !stalled)
                 return;
             _meetGap.Remove(loco.id);
-            if (!passed && other != null)
+            _meetCheck.Remove(loco.id);
+            _meetBlocked.Remove(loco.id);
+            if (!clear && other != null)
                 _meetSkip[loco.id] = (other.id, now + MeetSkip);
-            if (stalled && !passed)
+            if (clear && other != null)
+                Journal.Info($"Conductor: {loco.DisplayName} line ahead is clear of {other.DisplayName}; resuming toward {Name(route, plan.Station)}.");
+            else if (stalled && !clear)
             {
                 Journal.Info($"Conductor: {loco.DisplayName} gave up the meet with {other.DisplayName}: no closer in {MeetStall / 60:0} minutes.");
                 Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} stopped waiting for {Hyperlink.To(other)}, which isn't getting any closer; carrying on.");
             }
-            else if (tired && !passed)
+            else if (tired && !clear)
                 Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} waited half an hour for {(other != null ? Hyperlink.To(other) : "a train")}, which hasn't come; carrying on.");
             plan.MeetWith = "";
             plan.MeetSiding = "";
@@ -2242,9 +2380,9 @@ namespace Conductor
 
         // The fuel stop to use now, if anything's below the refuel level (or, after filling at
         // one stop, anything not full that a stop close by serves).
-        private static CarLoadTargetLoader FuelNeeded(BaseLocomotive loco, Plan plan, CarLoadTargetLoader justUsed)
+        private static CarLoadTargetLoader FuelNeeded(BaseLocomotive loco, Plan plan, CarLoadTargetLoader justUsed, float? belowOverride = null)
         {
-            float below = plan.RefuelBelow / 100f;
+            float below = belowOverride ?? (plan.RefuelBelow / 100f);
             List<string> carried = Fuel.LoadsFor(loco);
             Vector3 at = Graph.Shared.GetPosition(loco.LocationF);
             CarLoadTargetLoader best = null;
@@ -2275,9 +2413,10 @@ namespace Conductor
             return best;
         }
 
-        private static void GoFuel(BaseLocomotive loco, Plan plan, CarLoadTargetLoader loader)
+        private static void GoFuel(BaseLocomotive loco, Plan plan, CarLoadTargetLoader loader, int? thresholdPct = null)
         {
-            Journal.Info($"Conductor: {loco.DisplayName} heading for {Fuel.Describe(loader.load.id).ToLowerInvariant()} near {Wyes.NearestStop(Fuel.Point(loader))?.DisplayName}: {Fuel.Describe(loader.load.id)} at {Fuel.Level(loco, loader.load.id):P0}, refuel below {plan.RefuelBelow}%.");
+            int pct = thresholdPct ?? plan.RefuelBelow;
+            Journal.Info($"Conductor: {loco.DisplayName} heading for {Fuel.Describe(loader.load.id).ToLowerInvariant()} near {Wyes.NearestStop(Fuel.Point(loader))?.DisplayName}: {Fuel.Describe(loader.load.id)} at {Fuel.Level(loco, loader.load.id):P0}, refuel below {pct}%.");
             plan.Loader = loader.keyValueObject.RegisteredId;
             plan.Tries = 0;
             plan.Phase = Phase.ToFuel;
@@ -2291,7 +2430,7 @@ namespace Conductor
             if (!Fuel.TryApproach(loco, loader, out Location target, out bool clearing, out string why))
             {
                 Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} skipped taking {what}: {why}.");
-                Head(loco, plan, StationStop(plan));
+                AfterFuel(loco, plan, Route(plan));
                 return;
             }
             Send(loco, plan, target);
@@ -2303,7 +2442,7 @@ namespace Conductor
             CarLoadTargetLoader loader = Fuel.Find(plan.Loader);
             if (loader == null)
             {
-                Head(loco, plan, StationStop(plan));
+                AfterFuel(loco, plan, route);
                 return;
             }
             if (!loco.IsStopped(2f) || ae.Orders.Waypoint.HasValue)
@@ -2314,7 +2453,7 @@ namespace Conductor
                 if (!Fuel.SetLoading(loader, true))
                 {
                     Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} couldn't work the {what} spout; carrying on.");
-                    Head(loco, plan, StationStop(plan));
+                    AfterFuel(loco, plan, route);
                     return;
                 }
                 plan.Phase = Phase.Fueling;
@@ -2331,7 +2470,7 @@ namespace Conductor
             if (++plan.Tries > MaxFuelMoves)
             {
                 Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} couldn't line up for {what} (off by {Fuel.Miss(loco, loader):0.0} m); carrying on.");
-                Head(loco, plan, StationStop(plan));
+                AfterFuel(loco, plan, route);
                 return;
             }
             SendToFuel(loco, plan, loader);
@@ -2342,7 +2481,7 @@ namespace Conductor
             CarLoadTargetLoader loader = Fuel.Find(plan.Loader);
             if (loader == null)
             {
-                Head(loco, plan, StationStop(plan));
+                AfterFuel(loco, plan, route);
                 return;
             }
             double now = TimeWeather.Now.TotalSeconds;
@@ -2363,11 +2502,47 @@ namespace Conductor
             CarLoadTargetLoader more = FuelNeeded(loco, plan, loader);
             if (more != null)
             {
-                GoFuel(loco, plan, more);
+                GoFuel(loco, plan, more, 98);
                 return;
             }
+            AfterFuel(loco, plan, route);
+        }
+
+        // Continues after refueling (or skipping a fuel stop) according to why the train went for fuel:
+        // overnight layup parking, returning to an end station to turn/board, or continuing mid-run.
+        private static void AfterFuel(BaseLocomotive loco, Plan plan, List<Station> route)
+        {
+            int purpose = plan.FuelPurpose;
             plan.Loader = "";
-            Head(loco, plan, StationStop(plan));
+            plan.FuelPurpose = FuelPurposeMidRun;
+            if (purpose == FuelPurposeBeforeLayup)
+            {
+                PassengerStop stop = StationStop(plan) ?? (route != null && route.Count > 0 ? route[0].Stop : null);
+                StartLayover(loco, plan, stop, skipRefuel: true);
+                return;
+            }
+            if (purpose == FuelPurposeEndOfLine)
+            {
+                PassengerStop endStop = StationStop(plan);
+                if (endStop != null)
+                {
+                    if (route != null && route.Count >= 2 && NeedsEndTurn(loco, plan, endStop, route))
+                    {
+                        plan.RefuelBeforeBoard = false;
+                        plan.TurnBeforeBoard = true;
+                        TryTurnBeforeBoard(loco, plan, route);
+                        return;
+                    }
+                    if (AtStation(loco, endStop))
+                        Arrive(loco, plan, endStop);
+                    else
+                        Head(loco, plan, endStop);
+                    return;
+                }
+                plan.RefuelBeforeBoard = false;
+            }
+            PassengerStop next = StationStop(plan) ?? (route != null && route.Count >= 2 ? NextFromHere(loco, plan, route) : null);
+            Head(loco, plan, next);
         }
 
         // The next station from wherever the train is now, as it may have been driven by hand while
@@ -2541,7 +2716,7 @@ namespace Conductor
             }
             plan.Aimed = false;
             Send(loco, plan, platform.Value);
-            plan.Status = plan.TurnBeforeBoard
+            plan.Status = (plan.TurnBeforeBoard || plan.RefuelBeforeBoard)
                 ? $"Returning to {stop.DisplayName} to board{(Platforms.LastWasSiding ? " (siding)" : "")}"
                 : $"Heading for {stop.DisplayName}{(Platforms.LastWasSiding ? " (siding)" : "")}";
         }

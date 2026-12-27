@@ -62,10 +62,10 @@ namespace Conductor
             why = null;
             oncoming = null;
             Graph graph = Graph.Shared;
-            List<Leg> ours = RouteOf(loco, LookAhead);
+            List<Car> train = loco.EnumerateCoupled().ToList();
+            List<Leg> ours = PlannedRouteOf(loco, train, LookAhead);
             if (ours == null || ours.Count == 0)
                 return null;
-            List<Car> train = loco.EnumerateCoupled().ToList();
             var mine = new HashSet<Car>(train);
             var seen = new HashSet<Car>(mine);
             foreach (BaseLocomotive other in TrainController.Shared.Cars.OfType<BaseLocomotive>().ToList())
@@ -101,10 +101,10 @@ namespace Conductor
                 {
                     // Leave it to them, unless they've no siding ahead either: then whichever is
                     // nearer a siding behind it backs into it.
-                    List<Leg> theirRoute = RouteOf(other, LookAhead);
+                    List<Leg> theirRoute = PlannedRouteOf(other, theirs, LookAhead);
                     List<Leg> ourPath = PathOf(loco, train);
-                    if (theirRoute == null || ourPath == null
-                        || Choose(graph, other, theirs, theirRoute, loco, train, ourPath, theirPlan.SpeedMph, out _) != null)
+                    if (theirRoute != null && ourPath != null
+                        && Choose(graph, other, theirs, theirRoute, loco, train, ourPath, theirPlan.SpeedMph, out _) != null)
                         return null;
                     return BackInto(graph, loco, train, ours, other, theirs, path, theyRun, out why);
                 }
@@ -127,6 +127,115 @@ namespace Conductor
                 return false;
             List<Leg> path = PathOf(other, theirs);
             return path == null || !path.Any(l => siding.Contains(l.Segment));
+        }
+
+        // Whether the line ahead to `targetSpot` is clear of `other` so Conductor can proceed without
+        // waiting for `other` to physically pass the siding (e.g. a work train working the adjacent
+        // siding track, or an opposing train that ducked into a siding/spur or already cleared the
+        // switch ahead of us).
+        public static bool LineClearAhead(BaseLocomotive loco, BaseLocomotive other, Location? targetSpot, HashSet<TrackSegment> siding)
+        {
+            if (other == null || other.IsInBardo)
+                return true;
+            if (!targetSpot.HasValue)
+                return Passed(other, siding);
+            Graph graph = Graph.Shared;
+            if (graph == null)
+                return Passed(other, siding);
+
+            List<Car> theirs = other.EnumerateCoupled().ToList();
+            List<Leg> theirPath = PathOf(other, theirs);
+
+            List<Car> mine = loco.EnumerateCoupled().ToList();
+            float myLength = AutoEngineerPlanner.CalculateTotalLength(mine);
+            bool forward = new AutoEngineerPersistence(loco.KeyValueObject).Orders.Forward;
+            var waypoint = new OrderWaypoint(Graph.LocationToString(targetSpot.Value), null);
+            List<RouteSearch.Step> ourSteps;
+            bool ok;
+            LogRouteRefusals.Suppress = true;
+            try
+            {
+                ok = AutoEngineerPlanner.TryPlanRoute(loco, mine, myLength, forward, waypoint, graph,
+                    out _, out ourSteps, out _, out _, out _);
+            }
+            finally
+            {
+                LogRouteRefusals.Suppress = false;
+            }
+            if (!ok || ourSteps == null || ourSteps.Count < 2)
+                return false;
+
+            var ourLegs = new List<Leg>();
+            var ourSegments = new HashSet<TrackSegment>();
+            var ourSwitches = new HashSet<TrackNode>();
+            float at = 0f;
+            for (int i = 1; i < ourSteps.Count && at < LookAhead; i++)
+            {
+                if (ourSteps[i].LeadingEnd != ourSteps[i - 1].LeadingEnd && at > 2f)
+                    break;
+                TrackSegment seg = ourSteps[i].Location.segment;
+                if (seg == null)
+                    continue;
+                ourLegs.Add(new Leg { Segment = seg, Exit = ourSteps[i].Node, At = at });
+                ourSegments.Add(seg);
+                if (ourSteps[i].Node != null && graph.IsSwitch(ourSteps[i].Node))
+                    ourSwitches.Add(ourSteps[i].Node);
+                at += seg.GetLength();
+            }
+            if (ourLegs.Count == 0)
+                return Passed(other, siding);
+
+            // 1. None of `other`'s cars may sit on our route ahead or foul a switch along it.
+            foreach (Car c in theirs)
+            {
+                if ((c.LocationF.segment != null && ourSegments.Contains(c.LocationF.segment))
+                    || (c.LocationR.segment != null && ourSegments.Contains(c.LocationR.segment)))
+                    return false;
+            }
+            foreach (TrackNode sw in ourSwitches)
+            {
+                if (FoulsSwitch(graph, sw, theirs))
+                    return false;
+            }
+
+            // 2. `other`'s intended path must not enter or oppose our route ahead within NearEnough.
+            if (theirPath != null && theirPath.Any(l => l.At <= NearEnough && ourSegments.Contains(l.Segment)))
+                return false;
+
+            return true;
+        }
+
+        // Whether any car of `theirs` sits on a track connected to switch `sw` within its fouling distance.
+        private static bool FoulsSwitch(Graph graph, TrackNode sw, List<Car> theirs)
+        {
+            float foul = 15f;
+            try { foul = Mathf.Max(10f, graph.CalculateFoulingDistance(sw)) + 3f; }
+            catch (System.Exception) { }
+            IReadOnlyList<TrackSegment> connected = graph.SegmentsConnectedTo(sw);
+            if (connected == null)
+                return false;
+            var nearSegs = new HashSet<TrackSegment>();
+            foreach (TrackSegment s in connected)
+            {
+                if (s == null)
+                    continue;
+                nearSegs.Add(s);
+                if (s.GetLength() < foul)
+                {
+                    TrackNode otherNode = s.GetOtherNode(sw);
+                    IReadOnlyList<TrackSegment> more = otherNode != null ? graph.SegmentsConnectedTo(otherNode) : null;
+                    if (more != null && more.Count == 2)
+                        nearSegs.Add(more[0] == s ? more[1] : more[0]);
+                }
+            }
+            Vector3 swPos = sw.Position;
+            foreach (Car c in theirs)
+            {
+                if ((c.LocationF.segment != null && nearSegs.Contains(c.LocationF.segment) && Fuel.Flat(graph.GetPosition(c.LocationF), swPos) < foul)
+                    || (c.LocationR.segment != null && nearSegs.Contains(c.LocationR.segment) && Fuel.Flat(graph.GetPosition(c.LocationR), swPos) < foul))
+                    return true;
+            }
+            return false;
         }
 
         // Where to wait: the farthest passing siding on this train's route that it can be into before
@@ -187,9 +296,32 @@ namespace Conductor
                 }
             }
 
+            // Earliest leg of `ours` occupied by `theirCars`: any passing siding whose entry switch
+            // lies at or after this is *behind* `other` (unreachable without driving through it).
+            int otherAtIndex = int.MaxValue;
+            if (theirCars != null)
+            {
+                var theirCarSegs = new HashSet<TrackSegment>();
+                foreach (Car c in theirCars)
+                {
+                    if (c.LocationF.segment != null) theirCarSegs.Add(c.LocationF.segment);
+                    if (c.LocationR.segment != null) theirCarSegs.Add(c.LocationR.segment);
+                }
+                for (int k = 0; k < ours.Count; k++)
+                {
+                    if (theirCarSegs.Contains(ours[k].Segment))
+                    {
+                        otherAtIndex = k;
+                        break;
+                    }
+                }
+            }
+
             var options = new List<(Meet meet, float at, bool inTime)>();
             foreach (Passing p in PassingSidings(graph, ours))
             {
+                if (otherAtIndex <= p.EntryIndex)
+                    continue;
                 bool theyTakeOurs = p.Track.Any(theirSegments.ContainsKey);
                 bool theyTakeOther = p.Around.Any(a => theirSegments.ContainsKey(a.segment));
                 if (theyTakeOurs == theyTakeOther)
@@ -244,7 +376,7 @@ namespace Conductor
             }
             if (theyRun)
             {
-                List<Leg> theirRoute = RouteOf(other, LookAhead);
+                List<Leg> theirRoute = PlannedRouteOf(other, theirs, LookAhead);
                 List<Leg> ourPath = PathOf(loco, train);
                 float theirDist = float.MaxValue;
                 Meet theirs2 = theirRoute == null || ourPath == null ? null : Behind(graph, other, theirs, theirRoute, loco, ourPath, out theirDist);
@@ -280,14 +412,19 @@ namespace Conductor
             Vector3 aheadAt = ours[0].Exit != null ? ours[0].Exit.Position : graph.GetPosition(endA);
             bool aLeads = endA.segment == ahead && endB.segment != ahead
                 || (endA.segment == ahead) == (endB.segment == ahead) && Vector3.Distance(graph.GetPosition(endA), aheadAt) < Vector3.Distance(graph.GetPosition(endB), aheadAt);
-            Location lead = aLeads ? endA : endB, rear = aLeads ? endB : endA;
-            Vector3 back = graph.GetPosition(rear) - graph.GetPosition(lead);
+            // Use the rearmost car's own outward tangent (immune to curves bending the whole train).
+            Car rearCar = aLeads ? train[train.Count - 1] : train[0];
+            Location rear = aLeads ? rearCar.LocationFor(Car.LogicalEnd.B) : rearCar.LocationFor(Car.LogicalEnd.A);
+            Location rearIn = aLeads ? rearCar.LocationFor(Car.LogicalEnd.A) : rearCar.LocationFor(Car.LogicalEnd.B);
+            Vector3 back = graph.GetPosition(rear) - graph.GetPosition(rearIn);
             TrackSegment seg = rear.segment;
             TrackNode toward = Vector3.Dot(seg.a.Position - graph.GetPosition(rear), back) >= Vector3.Dot(seg.b.Position - graph.GetPosition(rear), back) ? seg.a : seg.b;
-            List<Leg> behind = Follow(graph, seg, toward, 4000f);
+            // Follow the main line behind the train (not thrown spur switches) so we never miss a passing siding.
+            List<Leg> behind = Follow(graph, seg, toward, 6000f, followMain: true);
             float length = AutoEngineerPlanner.CalculateTotalLength(train);
             var mine = new HashSet<Car>(train);
             var theirSegments = new HashSet<TrackSegment>(theirs.Select(l => l.Segment));
+            bool forward = new AutoEngineerPersistence(loco.KeyValueObject).Orders.Forward;
             foreach (Passing p in PassingSidings(graph, behind))
             {
                 bool theyTakeTrack = p.Track.Any(theirSegments.Contains);
@@ -312,6 +449,20 @@ namespace Conductor
                     continue;
                 float fromY = clearY + spare * 0.5f;
                 Location spot = Wyes.AlongBack(onAround ? p.Around : p.TrackSteps, fromY);
+                // Verify the reverse path into this siding is actually routable (not blocked behind us).
+                bool routable;
+                LogRouteRefusals.Suppress = true;
+                try
+                {
+                    routable = AutoEngineerPlanner.TryPlanRoute(loco, train, length, forward,
+                        new OrderWaypoint(Graph.LocationToString(spot), null), graph, out _, out _, out _, out _, out _);
+                }
+                finally
+                {
+                    LogRouteRefusals.Suppress = false;
+                }
+                if (!routable)
+                    continue;
                 var siding = new HashSet<TrackSegment>(p.Track);
                 siding.UnionWith(p.Around.Select(a => a.segment));
                 distance = p.YAt;
@@ -329,6 +480,7 @@ namespace Conductor
         private sealed class Passing
         {
             public TrackNode X, Y;
+            public int EntryIndex;
             public List<TrackSegment> Track;
             public List<(TrackNode from, TrackSegment segment)> TrackSteps;
             public float TrackLength;
@@ -374,6 +526,7 @@ namespace Conductor
                     yield return new Passing
                     {
                         X = x, Y = y,
+                        EntryIndex = i,
                         Track = new List<TrackSegment>(track),
                         TrackSteps = new List<(TrackNode from, TrackSegment segment)>(trackSteps),
                         TrackLength = trackLength,
@@ -432,7 +585,7 @@ namespace Conductor
             if (ae.Mode == AutoEngineerMode.Waypoint)
             {
                 if (ae.Orders.Waypoint.HasValue)
-                    return RouteOf(loco, LookAhead, true);
+                    return PlannedRouteOf(loco, train, LookAhead, true);
                 // Waypoint Queue Plus look-ahead: if between queued waypoints, peek at the next queued target.
                 string[] queued = WaypointQueueGuard.GetQueuedLocationStrings(loco, 1);
                 if (queued.Length > 0)
@@ -479,8 +632,9 @@ namespace Conductor
             return Follow(graph, segment, toward, FollowAhead);
         }
 
-        // Along the track from a segment out by one of its nodes, through switches as they lie.
-        private static List<Leg> Follow(Graph graph, TrackSegment segment, TrackNode toward, float limit)
+        // Along the track from a segment out by one of its nodes, through switches as they lie (or
+        // along the main/priority open route when followMain is true).
+        private static List<Leg> Follow(Graph graph, TrackSegment segment, TrackNode toward, float limit, bool followMain = false)
         {
             var legs = new List<Leg>();
             float at = 0f;
@@ -494,8 +648,22 @@ namespace Conductor
                 {
                     if (segment == enter)
                     {
-                        graph.SegmentsReachableFrom(enter, enter.EndForNode(toward), out TrackSegment normal, out TrackSegment reversed);
-                        next = toward.isThrown ? reversed : normal;
+                        if (followMain)
+                        {
+                            next = Wyes.OnwardFromPoints(graph, toward, enter);
+                            if (next != null && (!next.GroupEnabled || !next.Available))
+                            {
+                                graph.SegmentsReachableFrom(enter, enter.EndForNode(toward), out TrackSegment normal, out TrackSegment reversed);
+                                TrackSegment alt = next == normal ? reversed : normal;
+                                if (alt != null && alt.GroupEnabled && alt.Available)
+                                    next = alt;
+                            }
+                        }
+                        else
+                        {
+                            graph.SegmentsReachableFrom(enter, enter.EndForNode(toward), out TrackSegment normal, out TrackSegment reversed);
+                            next = toward.isThrown ? reversed : normal;
+                        }
                     }
                     else
                     {
@@ -517,6 +685,75 @@ namespace Conductor
 
         // Whether the Auto Engineer currently holds a planned route for this locomotive.
         public static bool HasRoute(BaseLocomotive loco) => RouteOf(loco, 50f) != null;
+
+        // A waypoint train's route ahead: uses the Auto Engineer's live cached route when present and
+        // not truncated right in front of a blocker; otherwise plans a car-ignoring route to its active
+        // waypoint so two trains stopped nose-to-nose on single track still see each other's full path
+        // and resolve who backs into a siding.
+        private static List<Leg> PlannedRouteOf(BaseLocomotive loco, List<Car> train, float limit, bool untilReversal = false)
+        {
+            List<Leg> live = RouteOf(loco, limit, untilReversal);
+            var ae = new AutoEngineerOrdersHelper(loco, new AutoEngineerPersistence(loco.KeyValueObject));
+            if (ae.Mode != AutoEngineerMode.Waypoint || !ae.Orders.Waypoint.HasValue)
+                return live;
+            Graph graph = Graph.Shared;
+            if (graph == null)
+                return live;
+            Location target;
+            try
+            {
+                target = graph.ResolveLocationString(ae.Orders.Waypoint.Value.LocationString);
+            }
+            catch (System.Exception)
+            {
+                return live;
+            }
+            if (live != null && live.Count > 0)
+            {
+                float liveDist = live[live.Count - 1].At + (live[live.Count - 1].Segment != null ? live[live.Count - 1].Segment.GetLength() : 0f);
+                if (liveDist >= 300f || Fuel.Flat(graph.GetPosition(loco.LocationF), graph.GetPosition(target)) <= 350f)
+                    return live;
+            }
+            try
+            {
+                bool stopped = loco.IsStopped();
+                bool fwd = stopped ? ae.Orders.Forward : loco.velocity >= 0f;
+                Location start;
+                ConsistEnd startEnd;
+                if (loco.EndToLogical(fwd ? Car.End.F : Car.End.R) == Car.LogicalEnd.A)
+                {
+                    start = loco.EnumerateCoupled(Car.LogicalEnd.A).First().WheelBoundsA;
+                    startEnd = ConsistEnd.A;
+                }
+                else
+                {
+                    start = loco.EnumerateCoupled(Car.LogicalEnd.B).First().WheelBoundsB.Flipped();
+                    startEnd = ConsistEnd.B;
+                }
+                var steps = new List<RouteSearch.Step>();
+                float length = AutoEngineerPlanner.CalculateTotalLength(train);
+                if (!graph.FindRoute(start, target, HeuristicCosts.AutoEngineer, steps, out _, false, length, 0f, 5000, null, null, null, false, startEnd)
+                    || steps.Count < 2)
+                    return live;
+                var legs = new List<Leg>();
+                float at = 0f;
+                for (int i = 1; i < steps.Count && at < limit; i++)
+                {
+                    if (untilReversal && steps[i].LeadingEnd != steps[i - 1].LeadingEnd && at > 2f)
+                        break;
+                    TrackSegment seg = steps[i].Location.segment;
+                    if (seg == null)
+                        continue;
+                    legs.Add(new Leg { Segment = seg, Exit = steps[i].Node, At = at });
+                    at += seg.GetLength();
+                }
+                return legs.Count > 0 ? legs : live;
+            }
+            catch (System.Exception)
+            {
+                return live;
+            }
+        }
 
         // The rest of a train's Auto Engineer route, as far as this.
         // untilReversal: stop where the train changes direction (a switching move doesn't come on past it).

@@ -94,12 +94,17 @@ namespace Conductor
         public bool LayUp { get => _p["night"].BoolValue; set => _p["night"] = Value.Bool(value); }
         public int LastRunMinutes { get => _p["lastRun"].IntValueOrDefault(20 * 60 + 30); set => _p["lastRun"] = Value.Int(value); }
         public int ResumeMinutes { get => _p["resumeAt"].IntValueOrDefault(6 * 60); set => _p["resumeAt"] = Value.Int(value); }
+        // Top up fuel/water before heading to the overnight layup spot.
+        public bool RefuelBeforeLayup { get => _p["refuelLayup"].BoolValue; set => _p["refuelLayup"] = Value.Bool(value); }
         // Optional Waypoint Queue Plus route ids to run when laying up / starting morning service.
         public string LayupRouteId { get => _p["layupRoute"].StringValue ?? ""; set => _p["layupRoute"] = Value.String(value ?? ""); }
         public string StartupRouteId { get => _p["startupRoute"].StringValue ?? ""; set => _p["startupRoute"] = Value.String(value ?? ""); }
 
-        // Refuel when coal, water or diesel falls below this, in percent.
+        // Refuel when coal, water or diesel falls below this at any stop, in percent.
         public int RefuelBelow { get => _p["refuelBelow"].IntValueOrDefault(35); set => _p["refuelBelow"] = Value.Int(value); }
+        // Optional higher refuel threshold checked at line ends after unloading (0 = off), so trains
+        // can top up while empty and avoid refueling mid-run unless fuel hits the critical level.
+        public int RefuelAtEndBelow { get => _p["refuelEnd"].IntValueOrDefault(0); set => _p["refuelEnd"] = Value.Int(value); }
         public int SpeedMph { get => _p["speed"].IntValueOrDefault(35); set => _p["speed"] = Value.Int(value); }
         // Timetable mode: run the game's timetable trains ticked here, one after another.
         public bool Timetable { get => _p["tt"].BoolValue; set => _p["tt"] = Value.Bool(value); }
@@ -186,8 +191,11 @@ namespace Conductor
         public string Station { get => _p["station"].StringValue ?? ""; set => _p["station"] = Value.String(value ?? ""); }
         // +1 down the list of stations, -1 up it.
         public int Direction { get => _p["dir"].IntValueOrDefault(1) >= 0 ? 1 : -1; set => _p["dir"] = Value.Int(value >= 0 ? 1 : -1); }
-        // The fuel stop being headed for or used.
+        // The fuel stop being headed for or used, and what to do after refueling (0 = mid-run, 1 = end of line, 2 = before layup).
         public string Loader { get => _p["loader"].StringValue ?? ""; set => _p["loader"] = Value.String(value ?? ""); }
+        public int FuelPurpose { get => _p["fuelWhy"].IntValueOrDefault(0); set => _p["fuelWhy"] = Value.Int(value); }
+        // Refueling at an end station before boarding: unload, refuel empty, then turn/board.
+        public bool RefuelBeforeBoard { get => _p["fuelBeforeBoard"].BoolValue; set => _p["fuelBeforeBoard"] = Value.Bool(value); }
         // Whether the station stop has been aimed again from close by.
         public bool Aimed { get => _p["aimed"].BoolValue; set => _p["aimed"] = Value.Bool(value); }
         // Lining-up attempts at the current fuel stop.

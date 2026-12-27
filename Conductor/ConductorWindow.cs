@@ -378,6 +378,12 @@ namespace Conductor
                 var p = new Plan(loco);
                 p.RefuelBelow = pct;
             }));
+            section.AddField("Refuel at Ends Below", section.AddDropdownIntPicker(new List<int> { 0, 25, 35, 50, 60, 70, 75, 80, 90 }, plan.RefuelAtEndBelow, pct => pct == 0 ? "Off" : $"{pct}%", canWrite, pct =>
+            {
+                var p = new Plan(loco);
+                p.RefuelAtEndBelow = pct;
+            }));
+            section.AddLabel("<size=85%>Refuel Below triggers after any stop (keep it low to avoid mid-run stops unless critical). Refuel at Ends Below tops up at an end of the line after unloading, while the coaches are empty.</size>");
             section.AddFieldToggle("Use Any Open Stop", () => new Plan(loco).AnyFuelStop, on =>
             {
                 var p = new Plan(loco);
@@ -470,6 +476,11 @@ namespace Conductor
                 var p = new Plan(loco);
                 p.ResumeMinutes = m;
             }));
+            section.AddFieldToggle("Refuel Before Parking", () => new Plan(loco).RefuelBeforeLayup, on =>
+            {
+                var p = new Plan(loco);
+                p.RefuelBeforeLayup = on;
+            }, canWrite);
             if (WaypointQueueGuard.HasPlusApi)
             {
                 List<KeyValuePair<string, string>> saved = WaypointQueueGuard.GetSavedRoutes();
