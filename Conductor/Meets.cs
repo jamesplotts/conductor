@@ -132,9 +132,12 @@ namespace Conductor
         // Whether the line ahead to `targetSpot` is clear of `other` so Conductor can proceed without
         // waiting for `other` to physically pass the siding (e.g. a work train working the adjacent
         // siding track, or an opposing train that ducked into a siding/spur or already cleared the
-        // switch ahead of us).
-        public static bool LineClearAhead(BaseLocomotive loco, BaseLocomotive other, Location? targetSpot, HashSet<TrackSegment> siding)
+        // switch ahead of us). `physicallyBlocked` is true whenever `other` (or anything on the
+        // track ahead) prevents a clear car-aware route to `targetSpot` or occupies/fouls our route
+        // — in which case Conductor must stay in the siding and never give up and drive into it.
+        public static bool LineClearAhead(BaseLocomotive loco, BaseLocomotive other, Location? targetSpot, HashSet<TrackSegment> siding, out bool physicallyBlocked)
         {
+            physicallyBlocked = false;
             if (other == null || other.IsInBardo)
                 return true;
             if (!targetSpot.HasValue)
@@ -163,7 +166,10 @@ namespace Conductor
                 LogRouteRefusals.Suppress = false;
             }
             if (!ok || ourSteps == null || ourSteps.Count < 2)
+            {
+                physicallyBlocked = true;
                 return false;
+            }
 
             var ourLegs = new List<Leg>();
             var ourSegments = new HashSet<TrackSegment>();
@@ -190,12 +196,18 @@ namespace Conductor
             {
                 if ((c.LocationF.segment != null && ourSegments.Contains(c.LocationF.segment))
                     || (c.LocationR.segment != null && ourSegments.Contains(c.LocationR.segment)))
+                {
+                    physicallyBlocked = true;
                     return false;
+                }
             }
             foreach (TrackNode sw in ourSwitches)
             {
                 if (FoulsSwitch(graph, sw, theirs))
+                {
+                    physicallyBlocked = true;
                     return false;
+                }
             }
 
             // 2. `other`'s intended path must not enter or oppose our route ahead within NearEnough.

@@ -61,6 +61,8 @@ namespace Conductor
         private readonly Dictionary<string, (float gap, double at)> _meetGap = new Dictionary<string, (float, double)>();
         private readonly Dictionary<string, float> _meetCheck = new Dictionary<string, float>();
         private readonly Dictionary<string, double> _meetBlocked = new Dictionary<string, double>();
+        private readonly Dictionary<string, bool> _meetRouteBlocked = new Dictionary<string, bool>();
+        private readonly HashSet<string> _meetBlockNoted = new HashSet<string>();
 
         public static void Install()
         {
@@ -84,6 +86,8 @@ namespace Conductor
             _instance?._lookedAhead.Clear();
             _instance?._meetCheck.Clear();
             _instance?._meetBlocked.Clear();
+            _instance?._meetRouteBlocked.Clear();
+            _instance?._meetBlockNoted.Clear();
         }
 
         private void Start() => StartCoroutine(Loop());
@@ -529,6 +533,11 @@ namespace Conductor
                             _instance._meetSkip[loco.id] = (plan.MeetWith, TimeWeather.Now.TotalSeconds + MeetSkip);
                         else
                             _instance?._lookedAhead.Remove(loco.id);
+                        _instance?._meetGap.Remove(loco.id);
+                        _instance?._meetCheck.Remove(loco.id);
+                        _instance?._meetBlocked.Remove(loco.id);
+                        _instance?._meetRouteBlocked.Remove(loco.id);
+                        _instance?._meetBlockNoted.Remove(loco.id);
                         plan.MeetWith = "";
                         plan.MeetSiding = "";
                         plan.MeetSpot = "";
@@ -2261,6 +2270,11 @@ namespace Conductor
                 }
                 return false;
             }
+            _meetGap.Remove(loco.id);
+            _meetCheck.Remove(loco.id);
+            _meetBlocked.Remove(loco.id);
+            _meetRouteBlocked.Remove(loco.id);
+            _meetBlockNoted.Remove(loco.id);
             plan.Phase = Phase.Meeting;
             plan.MeetWith = other.id;
             plan.MeetSiding = string.Join(";", meet.Siding.Select(s => s.id));
@@ -2301,6 +2315,7 @@ namespace Conductor
             if (plan.MeetWaiting)
                 plan.Status = $"Waiting for {(other != null ? other.DisplayName : "a train")} to clear the line";
             bool clear = other == null || other.IsInBardo;
+            bool physicallyBlocked = !_meetRouteBlocked.TryGetValue(loco.id, out bool cachedBlocked) || cachedBlocked;
             if (!clear)
             {
                 float realNow = Time.realtimeSinceStartup;
@@ -2310,7 +2325,8 @@ namespace Conductor
                     Station dest = route.FirstOrDefault(s => s.Id == plan.Station);
                     PassengerStop destStop = dest != null ? dest.Stop : StationStop(plan);
                     Location? targetSpot = destStop != null ? Platform(destStop, loco) : null;
-                    clear = Meets.LineClearAhead(loco, other, targetSpot, siding);
+                    clear = Meets.LineClearAhead(loco, other, targetSpot, siding, out physicallyBlocked);
+                    _meetRouteBlocked[loco.id] = physicallyBlocked;
                 }
             }
             double now = TimeWeather.Now.TotalSeconds;
@@ -2326,6 +2342,8 @@ namespace Conductor
                     _meetBlocked.Remove(loco.id);
                     _meetGap.Remove(loco.id);
                     _meetCheck.Remove(loco.id);
+                    _meetRouteBlocked.Remove(loco.id);
+                    _meetBlockNoted.Remove(loco.id);
                     Journal.Info($"Conductor: {loco.DisplayName} blocked on the way to its meet siding for {(other != null ? other.DisplayName : "a train")}; re-evaluating meet.");
                     plan.MeetWith = "";
                     plan.MeetSiding = "";
@@ -2342,21 +2360,41 @@ namespace Conductor
             {
                 _meetBlocked.Remove(loco.id);
             }
-            bool tired = plan.MeetWaiting && now - plan.Since > MeetPatience;
-            // A train that isn't getting any closer (switching a yard, say, or parked) isn't coming.
+            // Only give up on stall/timeout when our physical route ahead is actually open: if the
+            // other train is still physically blocking the single track ahead, leaving the siding
+            // would just drive straight back into a head-on deadlock.
+            bool tired = plan.MeetWaiting && !physicallyBlocked && now - plan.Since > MeetPatience;
+            // A train that isn't getting any closer (switching a yard, say, or parked off our route) isn't coming.
             bool stalled = false;
             if (plan.MeetWaiting && other != null && !clear)
             {
                 float gap = Fuel.Flat(Graph.Shared.GetPosition(loco.LocationF), Graph.Shared.GetPosition(other.LocationF));
                 if (!_meetGap.TryGetValue(loco.id, out (float gap, double at) best) || gap < best.gap - MeetCloser)
                     _meetGap[loco.id] = best = (gap, now);
-                stalled = now - best.at > MeetStall;
+                if (now - best.at > MeetStall)
+                {
+                    if (physicallyBlocked)
+                    {
+                        plan.Status = $"Waiting for {other.DisplayName}: blocking the line ahead";
+                        if (_meetBlockNoted.Add(loco.id))
+                        {
+                            Journal.Info($"Conductor: {loco.DisplayName} still holding in the siding; {other.DisplayName} is physically blocking the line ahead.");
+                            Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} is still holding in the siding; {Hyperlink.To(other)} is blocking the line ahead.");
+                        }
+                    }
+                    else
+                    {
+                        stalled = true;
+                    }
+                }
             }
             if (!clear && !tired && !stalled)
                 return;
             _meetGap.Remove(loco.id);
             _meetCheck.Remove(loco.id);
             _meetBlocked.Remove(loco.id);
+            _meetRouteBlocked.Remove(loco.id);
+            _meetBlockNoted.Remove(loco.id);
             if (!clear && other != null)
                 _meetSkip[loco.id] = (other.id, now + MeetSkip);
             if (clear && other != null)

@@ -45,6 +45,9 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.32 (2026-12-27)
+- **Never abandon a meet siding into a physically blocked track:** `Meets.LineClearAhead` now reports whether the other train is still physically blocking or fouling our route ahead (`physicallyBlocked`). While the single track ahead is physically blocked, the 5-minute stall and 30-minute patience timers no longer pull Conductor back out of the siding head-on toward the blocking train — instead Conductor stays safely in the siding, updates its status (`Waiting for <other>: blocking the line ahead`), posts a single console heads-up, and resumes immediately once the line clears.
+
 ### 0.2.31 (2026-12-27)
 - **Meets wait near the exit switch ahead:** trains taking a passing siding for a meet now pull up to the fouling-clearance point near the switch ahead (`Wyes.ClearanceAt`: switch fouling distance + 15 m, minimum 30.5 m) instead of stopping halfway between the two switches. Trains backing into a siding behind similarly back in just far enough to clear the near exit switch ahead, minimizing backup distance and getting underway faster once the line clears.
 
