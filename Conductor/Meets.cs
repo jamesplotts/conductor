@@ -336,9 +336,9 @@ namespace Conductor
                 float spare = trackLen - clearX - clearY - length;
                 if (spare < 0f)
                     continue;
-                // Center the train between both switches' clear points so neither end sits near a
-                // switch when the siding has room to spare, walking strictly along the chosen track.
-                float fromY = clearY + spare * 0.5f;
+                // Pull up to the clearance point near the exit switch ahead (`clearY` already adds
+                // fouling margin beyond the switch points), walking strictly along the chosen track.
+                float fromY = clearY;
                 Location spot = Wyes.AlongBack(waitOnOther ? p.Around : p.TrackSteps, fromY);
                 // In time: this train in and stopped before they reach the siding.
                 float theirsAt = p.Track.Concat(p.Around.Select(a => a.segment)).Where(theirSegments.ContainsKey).Select(s => theirSegments[s]).DefaultIfEmpty(0f).Min();
@@ -447,7 +447,10 @@ namespace Conductor
                 float spare = trackLen - clearX - clearY - length;
                 if (spare < 0f)
                     continue;
-                float fromY = clearY + spare * 0.5f;
+                // Back in just far enough to put the front end at `clearX` short of the near exit
+                // switch `p.X` (rear end sits `clearY + spare` short of `p.Y`), minimizing backup
+                // distance and keeping the nose ready at the switch ahead.
+                float fromY = clearY + spare;
                 Location spot = Wyes.AlongBack(onAround ? p.Around : p.TrackSteps, fromY);
                 // Verify the reverse path into this siding is actually routable (not blocked behind us).
                 bool routable;

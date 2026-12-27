@@ -45,6 +45,9 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.31 (2026-12-27)
+- **Meets wait near the exit switch ahead:** trains taking a passing siding for a meet now pull up to the fouling-clearance point near the switch ahead (`Wyes.ClearanceAt`: switch fouling distance + 15 m, minimum 30.5 m) instead of stopping halfway between the two switches. Trains backing into a siding behind similarly back in just far enough to clear the near exit switch ahead, minimizing backup distance and getting underway faster once the line clears.
+
 ### 0.2.30 (2026-12-27)
 - **Meets resume as soon as the line ahead is clear:** Conductor no longer waits for another train to physically pass both tracks of the meet siding when the route ahead is already clear (such as an MoW/work train working the adjacent siding track, or an opposing train that cleared into a siding/spur or past the exit switch ahead of us). Checks our actual car-aware route forward and switch fouling clearance every 2 seconds.
 - **Fixed head-on deadlocks between two Conductor trains:**
