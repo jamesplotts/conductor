@@ -177,6 +177,11 @@ namespace Conductor
                 var p = new Plan(loco);
                 p.MeetTrains = on;
             }, canWrite);
+            section.AddFieldToggle("Announce Departures", () => new Plan(loco).AnnounceDepartures, on =>
+            {
+                var p = new Plan(loco);
+                p.AnnounceDepartures = on;
+            }, canWrite);
             bool timetable = new Plan(loco).Timetable;
             if (!timetable)
                 OpposePicker(section, loco, canWrite);

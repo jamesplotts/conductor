@@ -1050,7 +1050,8 @@ namespace Conductor
             }
             if (!plan.Timetable && (at == 0 || at == route.Count - 1) && WaitForOpposing(loco, plan, route, stop))
                 return;
-            Journal.Info($"Conductor: {loco.DisplayName} leaving {stop.DisplayName} after {waited / 60:0.#} min: {seated} of {seats} seats taken ({pct}%), boarding for {string.Join(", ", ahead)}; {waiting} still waiting for them, coaches {(full ? "full" : "not full")}"
+            string timing = DepartureTiming(plan, stop.identifier);
+            Journal.Info($"Conductor: {loco.DisplayName} leaving {stop.DisplayName}{(timing != null ? " (" + timing + ")" : "")} after {waited / 60:0.#} min: {seated} of {seats} seats taken ({pct}%), boarding for {string.Join(", ", ahead)}; {waiting} still waiting for them, coaches {(full ? "full" : "not full")}"
                 + (hold > 0 ? $"; holding for {hold}%{(pct < hold && !full ? $", gave up after {plan.HoldMaxMinutes} min" : "")}" : "") + ".");
             if (full && waiting > 0)
                 Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} is full ({seated} of {seats} seats) leaving {stop.DisplayName}; {waiting.Pluralize("passenger")} left waiting. Another coach would carry them.");
@@ -1365,6 +1366,8 @@ namespace Conductor
                         Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} {note}");
                 }
             }
+            PassengerStop leaving = at >= 0 ? route[at].Stop : StationStop(plan);
+            AnnounceDeparture(loco, plan, leaving);
             CarLoadTargetLoader fuel = FuelNeeded(loco, plan, null);
             if (fuel != null)
             {
@@ -1373,6 +1376,43 @@ namespace Conductor
                 return;
             }
             Head(loco, plan, next);
+        }
+
+        // How early, on time, or late a timetable train is departing `stopId`, matching Railroader's
+        // Auto Engineer phrasing ("on time", "3 minutes late", "1 minute early"), or null outside
+        // Timetable Mode / when the stop has no scheduled departure time.
+        private static string DepartureTiming(Plan plan, string stopId)
+        {
+            if (!plan.Timetable || string.IsNullOrEmpty(stopId))
+                return null;
+            double? dep = Timetables.Departure(plan, stopId);
+            if (!dep.HasValue)
+                return null;
+            int nowMin = (int)Math.Floor(TimeWeather.Now.TotalSeconds / 60.0);
+            int depMin = (int)Math.Floor(dep.Value / 60.0);
+            int offset = nowMin - depMin;
+            if (offset == 0)
+                return "on time";
+            return offset > 0
+                ? $"{offset.Pluralize("minute")} late"
+                : $"{(-offset).Pluralize("minute")} early";
+        }
+
+        private static void AnnounceDeparture(BaseLocomotive loco, Plan plan, PassengerStop stop)
+        {
+            if (!plan.AnnounceDepartures || stop == null)
+                return;
+            string timing = DepartureTiming(plan, stop.identifier);
+            if (timing != null)
+            {
+                TT.Train train = Timetables.Find(plan.TimetableTrain);
+                string asTrain = train != null ? $" (train {train.DisplayStringShort})" : "";
+                Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)}{asTrain} departing {Hyperlink.To(stop)} {timing}.");
+            }
+            else
+            {
+                Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} departing {Hyperlink.To(stop)}.");
+            }
         }
 
         // Turns the train so the engine leads for the next leg: the whole train on this station's

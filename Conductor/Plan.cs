@@ -77,6 +77,9 @@ namespace Conductor
         // Look ahead for trains coming the other way and wait for them in a passing siding.
         public bool MeetTrains { get => _p["meets"].BoolValueOrDefault(true); set => _p["meets"] = Value.Bool(value); }
 
+        // Post an in-game console message when departing each station (with on-time / late timing in Timetable Mode).
+        public bool AnnounceDepartures { get => _p["announceDep"].BoolValueOrDefault(true); set => _p["announceDep"] = Value.Bool(value); }
+
         // Opposing train (another locomotive's Car.id, empty for none): paired trains wait at an end
         // of the line until the partner is also ready at the far end before leaving.
         public string OpposeId { get => _p["oppose"].StringValue ?? ""; set => _p["oppose"] = Value.String(value ?? ""); }
