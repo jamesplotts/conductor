@@ -45,6 +45,15 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.33 (2026-12-27)
+- **Multi-track stations automatically avoid occupied platform tracks:** in **Auto** mode at stations with more than one platform track (such as Dillsboro, Whittier, Sylva, Bryson, or dual-mainline stations), Conductor now checks whether each candidate platform track is occupied by another train or unroutable and automatically picks an open track around it (both on normal station approach and posed-waypoint return). If stopped near a multi-track station behind another train, `ToStation` rechecks every 5 seconds and switches to an open platform track.
+- **Re-enabling Conductor at a platform serves the station in place:** when you disable Conductor, move a train onto an open platform track at its destination station, and re-enable Conductor, `Resume()` now calls `Arrive()` directly instead of re-issuing `Head()` and shuffling the train onto an occupied adjacent track.
+- **Eliminated dual-mainline meet oscillation:** `LookAhead` now checks `Meets.LineClearAhead` before entering `Phase.Meeting`; when a fresh car-aware route around the oncoming train is already open (e.g. on a parallel dual-mainline track), Conductor clears the stale cached route and reroutes smoothly instead of repeatedly entering and clearing a backup meet.
+- **Blocked-layover recovery & main-line switch clearance:**
+  - If a train heading to lay up overnight gets blocked on a yard lead or repair track for more than 60 game seconds (e.g. meeting a freight nose-to-nose in an engine terminal), Conductor automatically excludes the blocked track and backs out to an alternate open repair track, nearby siding, or station — clearing both the yard lead and main-line switches.
+  - `Layover.FindBestRepairTrack` now checks (`ClearsMainLine`) that any tail overhang on a short repair track stays clear of higher-priority main-line switches so overnight trains never foul the main line.
+- **15-second debounce on Oppose Train early release:** a train holding at an end of the line now waits 15 real seconds before releasing early when its opposing partner appears to head toward the same end, preventing a quick **Turn Back** double-click or brief manual shuffle from breaking opposite-end sync.
+
 ### 0.2.32 (2026-12-27)
 - **Never abandon a meet siding into a physically blocked track:** `Meets.LineClearAhead` now reports whether the other train is still physically blocking or fouling our route ahead (`physicallyBlocked`). While the single track ahead is physically blocked, the 5-minute stall and 30-minute patience timers no longer pull Conductor back out of the siding head-on toward the blocking train — instead Conductor stays safely in the siding, updates its status (`Waiting for <other>: blocking the line ahead`), posts a single console heads-up, and resumes immediately once the line clears.
 

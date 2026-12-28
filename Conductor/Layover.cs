@@ -73,23 +73,29 @@ namespace Conductor
         }
 
         // Where to park for the night: on a nearby repair track that gets the most cars onto it
-        // (even if the tail overhangs the yard lead), so the shop works on them overnight; else on a
-        // passing siding nearby (the siding rather than the main); else null, to stay at the station.
-        // where says which, for the status line.
-        public static Location? FindSpot(BaseLocomotive loco, PassengerStop stop, out string where)
+        // (without fouling a higher-priority main-line switch), so the shop works on them overnight;
+        // else on a passing siding nearby (the siding rather than the main); else null, to stay at
+        // the station. `excludeSpot` skips a previously blocked track when retrying a stuck layover.
+        public static Location? FindSpot(BaseLocomotive loco, PassengerStop stop, out string where, string excludeSpot = null)
         {
             Graph graph = Graph.Shared;
             List<Car> train = loco.EnumerateCoupled().ToList();
             float length = AutoEngineerPlanner.CalculateTotalLength(train);
             TrackSpan platform = stop.TrackSpans.FirstOrDefault(t => t != null);
             Vector3 at = platform != null ? platform.GetCenterPoint() : graph.GetPosition(loco.LocationF);
+            TrackSegment excludeSeg = null;
+            if (!string.IsNullOrEmpty(excludeSpot))
+            {
+                try { excludeSeg = graph.ResolveLocationString(excludeSpot).segment; }
+                catch (System.Exception) { }
+            }
 
             // Repair tracks within normal range first (e.g. local roundhouse or neighboring-town engine
             // service like Sylva -> Dillsboro); only search farther afield if cars actually need work.
             bool worn = train.Any(NeedsWork);
-            Location? repairSpot = FindBestRepairTrack(graph, loco, train, length, at, RepairSearchNear, out where);
+            Location? repairSpot = FindBestRepairTrack(graph, loco, train, length, at, RepairSearchNear, excludeSeg, out where);
             if (!repairSpot.HasValue && worn)
-                repairSpot = FindBestRepairTrack(graph, loco, train, length, at, RepairSearchWorn, out where);
+                repairSpot = FindBestRepairTrack(graph, loco, train, length, at, RepairSearchWorn, excludeSeg, out where);
             if (repairSpot.HasValue)
                 return repairSpot;
             if (worn)
@@ -97,7 +103,7 @@ namespace Conductor
 
             Vector3 from = graph.GetPosition(loco.LocationF);
             foreach (Loop siding in Turns.LoopsNear(graph, at, Search)
-                .Where(l => l.Room >= length && !Occupied(graph, l, train))
+                .Where(l => l.Room >= length && !Occupied(graph, l, train) && (excludeSeg == null || !l.Track.Contains(excludeSeg)))
                 .OrderBy(l => l.Priority).ThenBy(l => Fuel.Flat(l.Center, at)))
             {
                 bool xFar = Fuel.Flat(siding.X.Position, from) > Fuel.Flat(siding.Y.Position, from);
@@ -111,11 +117,12 @@ namespace Conductor
             return null;
         }
 
-        // Among all reachable, unoccupied repair tracks within maxRange, pick the one that gets the
-        // most serviceable cars of this train onto the repair track (breaking ties by fully-inside
-        // cars, whole-train fit, longest usable track, then nearest).
+        // Among all reachable, unoccupied repair tracks within maxRange whose parked overhang stays
+        // clear of higher-priority main-line switches, pick the one that gets the most serviceable
+        // cars onto the repair track (breaking ties by fully-inside cars, whole-train fit, longest
+        // usable track, then nearest).
         private static Location? FindBestRepairTrack(Graph graph, BaseLocomotive loco, List<Car> train,
-            float length, Vector3 at, float maxRange, out string where)
+            float length, Vector3 at, float maxRange, TrackSegment excludeSeg, out string where)
         {
             where = null;
             var candidates = new List<(TrackSpan span, Industry industry, Location spot, int onTrack, int fullOnTrack, bool fitsWhole, float usable, float d)>();
@@ -130,11 +137,16 @@ namespace Conductor
                 {
                     if (span == null || !span.lower.HasValue || !span.upper.HasValue || span.Length < MinRepairSpan)
                         continue;
+                    if (excludeSeg != null && span.GetSegments().Contains(excludeSeg))
+                        continue;
                     float d = Fuel.Flat(span.GetCenterPoint(), at);
                     if (d > maxRange || Occupied(span, train))
                         continue;
                     Location spot = Platforms.FarEndFor(span, loco, out float usable);
-                    if (usable <= 0f || !CanRouteTo(loco, train, length, spot, out List<RouteSearch.Step> route))
+                    if (excludeSeg != null && spot.segment == excludeSeg)
+                        continue;
+                    if (usable <= 0f || !ClearsMainLine(graph, span, spot, length)
+                        || !CanRouteTo(loco, train, length, spot, out List<RouteSearch.Step> route))
                         continue;
                     ConsistEnd lead = LeadingEnd(graph, train, spot, route);
                     CountCarsOnTrack(repair, loco, lead, usable, out int onTrack, out int fullOnTrack);
@@ -159,6 +171,62 @@ namespace Conductor
             else if (!best.fitsWhole)
                 Journal.Info($"Conductor: {loco.DisplayName}: parking on a {best.span.Length:0} m repair track at {best.industry.DisplayName} (all {train.Count} cars on track).");
             return best.spot;
+        }
+
+        // Walks backwards along the train's parked body from `spot` to verify that any overhang past
+        // the repair track stays clear of higher-priority (main-line) switches, so an overnight train
+        // never leaves its rear car fouling the main line for other trains.
+        private static bool ClearsMainLine(Graph graph, TrackSpan span, Location spot, float length)
+        {
+            if (graph == null || spot.segment == null || length <= 0f)
+                return true;
+            int repairPriority = span.GetSegments().Where(s => s != null).Select(s => s.priority).DefaultIfEmpty(0).Max();
+            Location cursor = WaypointPose.IntoBody(spot, WaypointPose.ToBodyToward(spot.end));
+            float covered = 0f;
+            float checkLimit = length + 35f;
+            var visited = new HashSet<TrackNode>();
+            for (int guard = 0; guard < 200 && covered < checkLimit; guard++)
+            {
+                TrackSegment seg = cursor.segment;
+                if (seg == null)
+                    break;
+                float rem = cursor.DistanceUntilEnd();
+                covered += rem;
+                if (covered >= checkLimit)
+                    break;
+                TrackNode node = cursor.EndIsA ? seg.b : seg.a;
+                if (node == null || !visited.Add(node))
+                    break;
+                IReadOnlyList<TrackSegment> connected = graph.SegmentsConnectedTo(node);
+                if (connected == null || connected.Count <= 1)
+                    break;
+                if (graph.IsSwitch(node))
+                {
+                    float foul = 15f;
+                    try { foul = Mathf.Max(10f, graph.CalculateFoulingDistance(node)) + 5f; }
+                    catch (System.Exception) { }
+                    if (covered < length + foul && connected.Any(s => s != null && s.priority > repairPriority))
+                        return false;
+                    if (!graph.DecodeSwitchAt(node, out TrackSegment enter, out _, out _))
+                        break;
+                    TrackSegment next = seg == enter ? Wyes.OnwardFromPoints(graph, node, enter) : enter;
+                    if (next == null)
+                        break;
+                    cursor = new Location(next, 0f, next.EndForNode(node));
+                }
+                else if (connected.Count == 2)
+                {
+                    TrackSegment next = connected[0] == seg ? connected[1] : connected[0];
+                    if (next == null)
+                        break;
+                    cursor = new Location(next, 0f, next.EndForNode(node));
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return true;
         }
 
         private static ConsistEnd LeadingEnd(Graph graph, List<Car> train, Location spot, List<RouteSearch.Step> route)

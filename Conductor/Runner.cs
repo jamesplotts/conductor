@@ -63,6 +63,9 @@ namespace Conductor
         private readonly Dictionary<string, double> _meetBlocked = new Dictionary<string, double>();
         private readonly Dictionary<string, bool> _meetRouteBlocked = new Dictionary<string, bool>();
         private readonly HashSet<string> _meetBlockNoted = new HashSet<string>();
+        private readonly Dictionary<string, float> _platformRecheck = new Dictionary<string, float>();
+        private readonly Dictionary<string, double> _layoverBlocked = new Dictionary<string, double>();
+        private readonly Dictionary<string, float> _opposeBreak = new Dictionary<string, float>();
 
         public static void Install()
         {
@@ -88,6 +91,9 @@ namespace Conductor
             _instance?._meetBlocked.Clear();
             _instance?._meetRouteBlocked.Clear();
             _instance?._meetBlockNoted.Clear();
+            _instance?._platformRecheck.Clear();
+            _instance?._layoverBlocked.Clear();
+            _instance?._opposeBreak.Clear();
         }
 
         private void Start() => StartCoroutine(Loop());
@@ -356,7 +362,11 @@ namespace Conductor
             switch (plan.Phase)
             {
                 case Phase.ToStation:
-                    Head(loco, plan, NextFromHere(loco, plan, route));
+                    PassengerStop nextStop = NextFromHere(loco, plan, route);
+                    if (nextStop != null && AtStation(loco, nextStop) && loco.IsStopped(2f))
+                        Arrive(loco, plan, nextStop);
+                    else
+                        Head(loco, plan, nextStop);
                     break;
                 case Phase.ToFuel:
                 case Phase.Fueling:
@@ -785,6 +795,25 @@ namespace Conductor
                 if (platform != null && !OurWaypoint(plan, Graph.LocationToString(platform.Value)))
                     Send(loco, plan, platform.Value);
                 return;
+            }
+            // If stopped near a multi-track station (e.g. another train occupied our chosen track
+            // after ReAim, so AE is "Lookin' at another train"), switch to an open platform track.
+            if (ae.Orders.Waypoint.HasValue && loco.IsStopped(2f)
+                && Fuel.Flat(Graph.Shared.GetPosition(loco.LocationF), Center(station.Stop)) < 500f)
+            {
+                float realNow = Time.realtimeSinceStartup;
+                if (!_platformRecheck.TryGetValue(loco.id, out float lastRecheck) || realNow - lastRecheck >= 5f)
+                {
+                    _platformRecheck[loco.id] = realNow;
+                    Location? alt = Platform(station.Stop, loco);
+                    if (alt != null && !OurWaypoint(plan, Graph.LocationToString(alt.Value)))
+                    {
+                        Journal.Info($"Conductor: {loco.DisplayName} switching to open platform track at {station.Name} ({Graph.LocationToString(alt.Value)}).");
+                        Send(loco, plan, alt.Value);
+                        plan.Status = $"Heading for {station.Name}{(Platforms.LastWasSiding ? " (siding)" : "")}";
+                        return;
+                    }
+                }
             }
             // If a two-stage pull-past waypoint became unroutable (or was saved from an earlier build),
             // don't sit frozen retrying it every 10 s forever: clear it and re-head to the station.
@@ -1219,7 +1248,7 @@ namespace Conductor
         // If this train is paired to oppose another Conductor train, hold at an end of the line until
         // the partner is also ready at the far end (releasing both together without a tick-order race).
         // Returns true while holding at the station, false when free to leave.
-        private static bool WaitForOpposing(BaseLocomotive loco, Plan plan, List<Station> route, PassengerStop stop)
+        private bool WaitForOpposing(BaseLocomotive loco, Plan plan, List<Station> route, PassengerStop stop)
         {
             if (string.IsNullOrEmpty(plan.OpposeId))
             {
@@ -1301,6 +1330,21 @@ namespace Conductor
                 bool otherForOurEnd = otherPlan.Station == stop.identifier;
                 if (otherHeadingToUs || otherForOurEnd)
                 {
+                    // Debounce for 15 real seconds so a fleeting manual Turn Back / double-click
+                    // on the partner doesn't make the waiting train bolt out of its end station.
+                    float realNow = Time.realtimeSinceStartup;
+                    if (!_opposeBreak.TryGetValue(loco.id, out float firstSeen))
+                    {
+                        _opposeBreak[loco.id] = firstSeen = realNow;
+                    }
+                    if (realNow - firstSeen < 15f)
+                    {
+                        if (!plan.OpposeReady)
+                            plan.OpposeReady = true;
+                        plan.Status = $"At {stop.DisplayName}: waiting for {other.DisplayName} to reach {farEnd}";
+                        return true;
+                    }
+                    _opposeBreak.Remove(loco.id);
                     plan.OpposeReady = false;
                     plan.OpposeClearedAt = "";
                     string why = otherForOurEnd
@@ -1311,6 +1355,7 @@ namespace Conductor
                     Journal.Info($"Conductor: {loco.DisplayName} leaving {stop.DisplayName} without waiting: opposing train {other.DisplayName} is {why}.");
                     return false;
                 }
+                _opposeBreak.Remove(loco.id);
             }
 
             if (!plan.OpposeReady)
@@ -2188,10 +2233,50 @@ namespace Conductor
         }
 
         // Parked for the night; in the morning, back to the station to pick up passengers.
-        private static void LaidUp(BaseLocomotive loco, Plan plan, AutoEngineerOrdersHelper ae, List<Station> route)
+        private void LaidUp(BaseLocomotive loco, Plan plan, AutoEngineerOrdersHelper ae, List<Station> route)
         {
             if (!plan.ParkedUp)
             {
+                if (ae.Orders.Waypoint.HasValue && loco.IsStopped(2f))
+                {
+                    double now = TimeWeather.Now.TotalSeconds;
+                    if (!_layoverBlocked.TryGetValue(loco.id, out double blockedAt))
+                        _layoverBlocked[loco.id] = blockedAt = now;
+                    // Blocked on the way into a repair track or siding (e.g. another train on the
+                    // yard lead): back out and pick an alternate unblocked spot instead of sitting
+                    // frozen fouling the main-line switch.
+                    if (now - blockedAt > 60.0)
+                    {
+                        _layoverBlocked.Remove(loco.id);
+                        PassengerStop stop = StationStop(plan) ?? (route.Count > 0 ? route[0].Stop : null);
+                        string wasWhere = plan.ParkedAt;
+                        string altWhere = null;
+                        Location? alt = stop != null ? Layover.FindSpot(loco, stop, out altWhere, excludeSpot: plan.ParkSpot) : null;
+                        if (alt.HasValue)
+                        {
+                            plan.ParkSpot = Graph.LocationToString(alt.Value);
+                            plan.ParkedAt = altWhere;
+                            Send(loco, plan, alt.Value);
+                            plan.Status = $"Going to park for the night {altWhere}";
+                            Journal.Info($"Conductor: {loco.DisplayName} blocked heading to {wasWhere}; parking {altWhere} instead.");
+                            Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} couldn't get into {wasWhere} (blocked); parking {altWhere} instead.");
+                            return;
+                        }
+                        Location? backToStop = stop != null && !AtStation(loco, stop) ? Platform(stop, loco) : null;
+                        if (backToStop.HasValue)
+                        {
+                            plan.ParkSpot = Graph.LocationToString(backToStop.Value);
+                            plan.ParkedAt = "at " + stop.DisplayName;
+                            Send(loco, plan, backToStop.Value);
+                            plan.Status = $"Going to park for the night at {stop.DisplayName}";
+                            Journal.Info($"Conductor: {loco.DisplayName} blocked heading to {wasWhere}; returning to park at {stop.DisplayName}.");
+                            Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} couldn't get into {wasWhere} (blocked); parking at {stop.DisplayName} instead.");
+                            return;
+                        }
+                    }
+                    return;
+                }
+                _layoverBlocked.Remove(loco.id);
                 if (!loco.IsStopped(2f) || ae.Orders.Waypoint.HasValue)
                     return;
                 plan.ParkedUp = true;
@@ -2268,6 +2353,23 @@ namespace Conductor
                     plan.MeetWarned = other.id;
                     Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} sees {Hyperlink.To(other)} coming the other way, but {why}; carrying on.");
                 }
+                return false;
+            }
+            // If a fresh car-aware route to our destination is ALREADY clear of `other` (e.g. a
+            // parallel track on a dual mainline is open and only our stale cached route conflicted),
+            // reroute onto the clear track instead of entering a meet that would immediately clear.
+            PassengerStop destStop = StationStop(plan);
+            Location? destSpot = destStop != null ? Platform(destStop, loco) : null;
+            if (destSpot.HasValue && Meets.LineClearAhead(loco, other, destSpot, meet.Siding, out _))
+            {
+                Journal.Info($"Conductor: {loco.DisplayName} clear path around {other.DisplayName} to {destStop.DisplayName} is already open; rerouting instead of backing/meeting.");
+                _meetSkip[loco.id] = (other.id, TimeWeather.Now.TotalSeconds + 15.0);
+                var aeClear = new AutoEngineerOrdersHelper(loco, new AutoEngineerPersistence(loco.KeyValueObject));
+                if (aeClear.Mode == AutoEngineerMode.Waypoint && aeClear.Orders.Waypoint.HasValue)
+                    aeClear.ClearWaypoint();
+                if (loco.AutoEngineerPlanner != null)
+                    HarmonyLib.AccessTools.Method(typeof(AutoEngineerPlanner), "ClearRoute")?.Invoke(loco.AutoEngineerPlanner, null);
+                Head(loco, plan, destStop);
                 return false;
             }
             _meetGap.Remove(loco.id);

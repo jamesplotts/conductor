@@ -108,6 +108,8 @@ namespace Conductor
                 }
             }
 
+            var candidatesList = new List<(TrackSpan span, Location spot, bool isSiding, string why)>();
+            var addedSpans = new HashSet<TrackSpan>();
             if (preferSiding && candidates.Count > 1)
             {
                 var sidings = candidates.Select(s => (span: s, siding: Siding(graph, s)))
@@ -118,20 +120,98 @@ namespace Conductor
                 {
                     if (!candidates.Any(s => s != candidate.span && scores[s] < candidate.siding.Score))
                         continue;
+                    LastWhy = "";
                     Location? spot = InSiding(graph, stop, candidate.span, candidate.siding, loco, train, length);
                     if (spot.HasValue)
                     {
-                        LastWasSiding = true;
-                        return spot;
+                        candidatesList.Add((candidate.span, spot.Value, true, LastWhy));
+                        addedSpans.Add(candidate.span);
                     }
                 }
             }
-            // Otherwise the main line: of the candidate platform tracks, the least siding-like (ignoring
-            // spur switches branching off it), highest speed limit, nearest the depot building, then longest.
-            TrackSpan chosen = ordered[0];
-            LastWhy = $"{spans.Count} platform track(s); using {P(graph, chosen.lower.Value)} to {P(graph, chosen.upper.Value)}, {chosen.Length:0} m; "
-                + $"train {length:0} m, ends {P(graph, train[0].LocationFor(Car.LogicalEnd.A))} and {P(graph, train[train.Count - 1].LocationFor(Car.LogicalEnd.B))}; ";
-            return StopOnSpan(graph, stop, chosen, loco, train, length);
+            // Main line first, then any other candidate platform tracks as fallback when the preferred track is occupied.
+            foreach (TrackSpan span in ordered)
+            {
+                if (addedSpans.Contains(span))
+                    continue;
+                LastWhy = $"{spans.Count} platform track(s); using {P(graph, span.lower.Value)} to {P(graph, span.upper.Value)}, {span.Length:0} m; "
+                    + $"train {length:0} m, ends {P(graph, train[0].LocationFor(Car.LogicalEnd.A))} and {P(graph, train[train.Count - 1].LocationFor(Car.LogicalEnd.B))}; ";
+                Location spot = StopOnSpan(graph, stop, span, loco, train, length);
+                bool isSiding = span != ordered[0] && scores[span] > scores[ordered[0]];
+                candidatesList.Add((span, spot, isSiding, LastWhy));
+                addedSpans.Add(span);
+            }
+            if (candidatesList.Count == 0)
+                return null;
+
+            var chosenCand = candidatesList[0];
+            if (candidatesList.Count > 1)
+            {
+                var mine = new HashSet<Car>(train);
+                int freeRoutable = -1, freeAny = -1;
+                for (int ci = 0; ci < candidatesList.Count; ci++)
+                {
+                    var c = candidatesList[ci];
+                    if (TrackOccupied(graph, c.span, c.spot, mine))
+                        continue;
+                    if (freeAny < 0)
+                        freeAny = ci;
+                    if (CanRouteTo(loco, train, length, c.spot))
+                    {
+                        freeRoutable = ci;
+                        break;
+                    }
+                }
+                int pick = freeRoutable >= 0 ? freeRoutable : freeAny >= 0 ? freeAny : 0;
+                chosenCand = candidatesList[pick];
+                if (pick > 0)
+                    chosenCand.why += " (avoided occupied/blocked preferred track)";
+            }
+            LastWasSiding = chosenCand.isSiding;
+            LastWhy = chosenCand.why;
+            return chosenCand.spot;
+        }
+
+        // Whether any car outside `mine` stands on `span`, on `spot.segment`, or on the plain track
+        // extending from either end of `span` to its bounding switches.
+        private static bool TrackOccupied(Graph graph, TrackSpan span, Location spot, HashSet<Car> mine)
+        {
+            if (TrainController.Shared == null)
+                return false;
+            var segs = new HashSet<TrackSegment>(span.GetSegments().Where(s => s != null));
+            if (spot.segment != null)
+                segs.Add(spot.segment);
+            SpanChain chain = SpanChain.Build(graph, span);
+            if (chain != null)
+            {
+                PlainWalk back = WalkPlainToSwitch(graph, chain.First.Enter, chain.First.Segment, chain.First.StartDist);
+                PlainWalk fwd = WalkPlainToSwitch(graph, chain.Last.Exit, chain.Last.Segment, chain.Last.Segment.GetLength() - chain.Last.EndDist);
+                segs.UnionWith(back.SegmentsBeyond);
+                segs.UnionWith(fwd.SegmentsBeyond);
+            }
+            return TrainController.Shared.Cars.Any(c => !mine.Contains(c) && !c.IsInBardo
+                && ((c.LocationF.segment != null && segs.Contains(c.LocationF.segment))
+                    || (c.LocationR.segment != null && segs.Contains(c.LocationR.segment))));
+        }
+
+        private static bool CanRouteTo(BaseLocomotive loco, List<Car> train, float length, Location spot)
+        {
+            LogRouteRefusals.Suppress = true;
+            try
+            {
+                bool forward = new AutoEngineerPersistence(loco.KeyValueObject).Orders.Forward;
+                return AutoEngineerPlanner.TryPlanRoute(loco, train, length, forward,
+                    new OrderWaypoint(Graph.LocationToString(spot), null), Graph.Shared,
+                    out _, out _, out _, out _, out _);
+            }
+            catch (System.Exception)
+            {
+                return true;
+            }
+            finally
+            {
+                LogRouteRefusals.Suppress = false;
+            }
         }
 
         // Choices for a station with more than one platform track, ordered main-first.
@@ -293,6 +373,7 @@ namespace Conductor
                 }
             }
 
+            var mineSet = new HashSet<Car>(train);
             if (preferSiding && candidates.Count > 1)
             {
                 var sidings = candidates.Select(s => (span: s, siding: Siding(graph, s)))
@@ -307,7 +388,7 @@ namespace Conductor
                         continue;
                     Approach approach = DeduceDepartingApproach(graph, chain, next, loco, leadingEnd);
                     Location? sSpot = InSiding(graph, here, candidate.span, candidate.siding, loco, train, length, approach);
-                    if (sSpot.HasValue)
+                    if (sSpot.HasValue && !TrackOccupied(graph, candidate.span, sSpot.Value, mineSet))
                     {
                         mark = sSpot.Value;
                         bodyToward = WaypointPose.ToBodyToward(mark.end);
@@ -316,6 +397,19 @@ namespace Conductor
                         return true;
                     }
                 }
+            }
+
+            foreach (TrackSpan span in ordered)
+            {
+                if (!TrySpan(span, false, out chosenSpot, out _, out chosenSegs))
+                    continue;
+                if (ordered.Count > 1 && TrackOccupied(graph, span, chosenSpot, mineSet))
+                    continue;
+                mark = chosenSpot;
+                bodyToward = WaypointPose.ToBodyToward(mark.end);
+                isSiding = span != ordered[0] && scores[span] > scores[ordered[0]];
+                preferredTurns = BuildBodyTurns(graph, mark, bodyToward, length, chosenSegs);
+                return true;
             }
 
             if (!TrySpan(ordered[0], false, out chosenSpot, out _, out chosenSegs))
