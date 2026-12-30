@@ -2519,7 +2519,10 @@ namespace Conductor
         }
 
         // The fuel stop to use now, if anything's below the refuel level (or, after filling at
-        // one stop, anything not full that a stop close by serves).
+        // one stop, anything not full that a stop close by serves). When both coal and water
+        // are needed, prefer coal first so steam engines go straight to a coal tower (which
+        // usually has a water spout right beside it) instead of visiting a standalone station
+        // water column first and still having to drive to the coal tower afterward.
         private static CarLoadTargetLoader FuelNeeded(BaseLocomotive loco, Plan plan, CarLoadTargetLoader justUsed, float? belowOverride = null)
         {
             float below = belowOverride ?? (plan.RefuelBelow / 100f);
@@ -2527,6 +2530,7 @@ namespace Conductor
             Vector3 at = Graph.Shared.GetPosition(loco.LocationF);
             CarLoadTargetLoader best = null;
             float bestDistance = float.MaxValue;
+            bool bestIsCoal = false;
             HashSet<string> banned = plan.BannedFuelStops;
             List<CarLoadTargetLoader> candidates = plan.AnyFuelStop
                 ? Fuel.Open(carried).Where(l => !banned.Contains(l.keyValueObject.RegisteredId)).ToList()
@@ -2535,19 +2539,24 @@ namespace Conductor
             {
                 if (loader == justUsed)
                     continue;
+                if (justUsed != null && loader.load.id == justUsed.load.id)
+                    continue;
                 float level = Fuel.Level(loco, loader.load.id);
                 if (level < 0f)
                     continue;
                 bool wanted = justUsed != null
-                    ? level < 0.98f && Fuel.Flat(Fuel.Point(loader), Fuel.Point(justUsed)) <= NearbyFuel
+                    ? (level < 0.98f && Fuel.Flat(Fuel.Point(loader), Fuel.Point(justUsed)) <= NearbyFuel)
+                        || (belowOverride.HasValue && level < belowOverride.Value)
                     : level < below;
                 if (!wanted)
                     continue;
+                bool isCoal = justUsed == null && loader.load.id == Fuel.Coal;
                 float d = Fuel.Flat(Fuel.Point(loader), at);
-                if (d < bestDistance)
+                if ((isCoal && !bestIsCoal) || (isCoal == bestIsCoal && d < bestDistance))
                 {
                     bestDistance = d;
                     best = loader;
+                    bestIsCoal = isCoal;
                 }
             }
             return best;
@@ -2639,10 +2648,15 @@ namespace Conductor
             Journal.Info($"Conductor: {loco.DisplayName} done taking {what} at {level:P0} after {took / 60:0.0} game minutes{(stalled && level < 0.995f ? ", as it stopped filling" : "")}.");
             if (stalled && level < 0.995f)
                 Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} stopped taking {what} at {level:P0}; the stop may be empty.");
-            CarLoadTargetLoader more = FuelNeeded(loco, plan, loader);
+            float? followUpThreshold = plan.FuelPurpose == FuelPurposeBeforeLayup
+                ? 0.95f
+                : (plan.FuelPurpose == FuelPurposeEndOfLine && plan.RefuelAtEndBelow > 0
+                    ? plan.RefuelAtEndBelow / 100f
+                    : (float?)null);
+            CarLoadTargetLoader more = FuelNeeded(loco, plan, loader, followUpThreshold);
             if (more != null)
             {
-                GoFuel(loco, plan, more, 98);
+                GoFuel(loco, plan, more, followUpThreshold.HasValue ? (int)(followUpThreshold.Value * 100f) : 98);
                 return;
             }
             AfterFuel(loco, plan, route);

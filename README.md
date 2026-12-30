@@ -45,6 +45,9 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.34 (2026-12-30)
+- **Take coal before water when both are needed:** when a steam engine needs both coal and water (e.g. end-of-day **Refuel Before Parking** or **Refuel at Ends Below**), Conductor now heads to the nearest **coal chute first** and then tops up water right beside it, instead of stopping at a closer standalone station water column first and still having to drive over to the coal tower afterward. Also ensures follow-up refueling before layup or at line ends still tops up the second load even if the nearest water column is more than 200 m from the coal tower.
+
 ### 0.2.33 (2026-12-27)
 - **Multi-track stations automatically avoid occupied platform tracks:** in **Auto** mode at stations with more than one platform track (such as Dillsboro, Whittier, Sylva, Bryson, or dual-mainline stations), Conductor now checks whether each candidate platform track is occupied by another train or unroutable and automatically picks an open track around it (both on normal station approach and posed-waypoint return). If stopped near a multi-track station behind another train, `ToStation` rechecks every 5 seconds and switches to an open platform track.
 - **Re-enabling Conductor at a platform serves the station in place:** when you disable Conductor, move a train onto an open platform track at its destination station, and re-enable Conductor, `Resume()` now calls `Arrive()` directly instead of re-issuing `Head()` and shuffling the train onto an occupied adjacent track.
