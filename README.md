@@ -45,6 +45,13 @@ Taking the Auto Engineer off waypoints stops Conductor for that train.
 
 ## Changelog
 
+### 0.2.35 (2027-01-02)
+- **Turn before overnight parking (including with Refuel Before Parking):** when **Turn on Wyes** is enabled, Conductor now simulates the morning move from the overnight repair track or siding back to the starting station and parks using a native posed waypoint oriented for the morning run — turning smoothly through the local wye on the way (e.g. Bryson wye → Bryson repair track, Sylva wye → Dillsboro repair track, or Alarka Jct → Bryson repair track) and preventing the Auto Engineer from un-turning the train while entering the yard. Trains too long for the wye tail turn at the local wye first and then park in their turned orientation, and trains staying overnight at a station turn onto the departing platform spot (and return to the station after **Refuel Before Parking**).
+- **Automatic bypass rerouting around stopped work/MOW trains:** while running on a waypoint (`ToStation`, `ToFuel`, `LaidUp`), Conductor now checks every 5 seconds whether a stopped train or car is blocking or fouling a switch on its stale cached Auto Engineer route ahead and, when an open parallel bypass track exists, automatically forces a route rebuild around it instead of following a backing MOW train into a siding and stopping behind its bumper.
+- **Smarter meets around spurs and interchanges:**
+  - If Conductor is already standing in a passing loop (such as Whittier station) and an oncoming train is occupying the single track ahead before turning off into a spur/interchange, it now holds in place until the main line clears instead of trying to back out to a siding behind it.
+  - Gated relaxed reverse-siding backup (`Behind(..., relaxed: true)`) on an actual head-on block/deadlock so a train reversing into a spur a mile ahead no longer causes Conductor to back up into a siding behind it or broadcast a false "no passing siding" warning.
+
 ### 0.2.34 (2026-12-30)
 - **Take coal before water when both are needed:** when a steam engine needs both coal and water (e.g. end-of-day **Refuel Before Parking** or **Refuel at Ends Below**), Conductor now heads to the nearest **coal chute first** and then tops up water right beside it, instead of stopping at a closer standalone station water column first and still having to drive over to the coal tower afterward. Also ensures follow-up refueling before layup or at line ends still tops up the second load even if the nearest water column is more than 200 m from the coal tower.
 

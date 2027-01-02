@@ -72,12 +72,18 @@ namespace Conductor
             return false;
         }
 
+        public static Location? FindSpot(BaseLocomotive loco, PassengerStop stop, out string where, string excludeSpot = null)
+            => FindSpot(loco, stop, out where, out _, out _, excludeSpot);
+
         // Where to park for the night: on a nearby repair track that gets the most cars onto it
         // (without fouling a higher-priority main-line switch), so the shop works on them overnight;
         // else on a passing siding nearby (the siding rather than the main); else null, to stay at
         // the station. `excludeSpot` skips a previously blocked track when retrying a stuck layover.
-        public static Location? FindSpot(BaseLocomotive loco, PassengerStop stop, out string where, string excludeSpot = null)
+        public static Location? FindSpot(BaseLocomotive loco, PassengerStop stop, out string where,
+            out BodyToward bodyToward, out HashSet<TrackSegment> trackSegs, string excludeSpot = null)
         {
+            bodyToward = BodyToward.Unspecified;
+            trackSegs = null;
             Graph graph = Graph.Shared;
             List<Car> train = loco.EnumerateCoupled().ToList();
             float length = AutoEngineerPlanner.CalculateTotalLength(train);
@@ -93,11 +99,14 @@ namespace Conductor
             // Repair tracks within normal range first (e.g. local roundhouse or neighboring-town engine
             // service like Sylva -> Dillsboro); only search farther afield if cars actually need work.
             bool worn = train.Any(NeedsWork);
-            Location? repairSpot = FindBestRepairTrack(graph, loco, train, length, at, RepairSearchNear, excludeSeg, out where);
+            Location? repairSpot = FindBestRepairTrack(graph, loco, train, length, at, RepairSearchNear, excludeSeg, out where, out trackSegs);
             if (!repairSpot.HasValue && worn)
-                repairSpot = FindBestRepairTrack(graph, loco, train, length, at, RepairSearchWorn, excludeSeg, out where);
+                repairSpot = FindBestRepairTrack(graph, loco, train, length, at, RepairSearchWorn, excludeSeg, out where, out trackSegs);
             if (repairSpot.HasValue)
+            {
+                bodyToward = WaypointPose.ToBodyToward(repairSpot.Value.end);
                 return repairSpot;
+            }
             if (worn)
                 Journal.Info($"Conductor: {loco.DisplayName} has cars needing repair but no reachable, open repair track is nearby.");
 
@@ -111,6 +120,8 @@ namespace Conductor
                 if (!CanRouteTo(loco, train, length, spot, out _))
                     continue;
                 where = "in the siding near " + stop.DisplayName;
+                bodyToward = WaypointPose.ToBodyToward(spot.end.Flipped());
+                trackSegs = new HashSet<TrackSegment>(siding.Track);
                 return spot;
             }
             where = "at " + stop.DisplayName;
@@ -122,9 +133,10 @@ namespace Conductor
         // cars onto the repair track (breaking ties by fully-inside cars, whole-train fit, longest
         // usable track, then nearest).
         private static Location? FindBestRepairTrack(Graph graph, BaseLocomotive loco, List<Car> train,
-            float length, Vector3 at, float maxRange, TrackSegment excludeSeg, out string where)
+            float length, Vector3 at, float maxRange, TrackSegment excludeSeg, out string where, out HashSet<TrackSegment> spanSegs)
         {
             where = null;
+            spanSegs = null;
             var candidates = new List<(TrackSpan span, Industry industry, Location spot, int onTrack, int fullOnTrack, bool fitsWhole, float usable, float d)>();
             foreach (RepairTrack repair in OpsController.Shared.AllIndustryComponents.OfType<RepairTrack>())
             {
@@ -166,6 +178,7 @@ namespace Conductor
                 .ThenBy(c => c.d)
                 .First();
             where = "at " + best.industry.DisplayName;
+            spanSegs = new HashSet<TrackSegment>(best.span.GetSegments().Where(s => s != null));
             if (best.onTrack < train.Count)
                 Journal.Info($"Conductor: {loco.DisplayName}: parking on a {best.span.Length:0} m repair track at {best.industry.DisplayName} ({best.onTrack} of {train.Count} cars on track).");
             else if (!best.fitsWhole)

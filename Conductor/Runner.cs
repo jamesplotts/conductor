@@ -66,6 +66,8 @@ namespace Conductor
         private readonly Dictionary<string, float> _platformRecheck = new Dictionary<string, float>();
         private readonly Dictionary<string, double> _layoverBlocked = new Dictionary<string, double>();
         private readonly Dictionary<string, float> _opposeBreak = new Dictionary<string, float>();
+        private readonly Dictionary<string, float> _bypassCheck = new Dictionary<string, float>();
+        private readonly Dictionary<string, float> _bypassAt = new Dictionary<string, float>();
 
         public static void Install()
         {
@@ -94,6 +96,8 @@ namespace Conductor
             _instance?._platformRecheck.Clear();
             _instance?._layoverBlocked.Clear();
             _instance?._opposeBreak.Clear();
+            _instance?._bypassCheck.Clear();
+            _instance?._bypassAt.Clear();
         }
 
         private void Start() => StartCoroutine(Loop());
@@ -176,6 +180,7 @@ namespace Conductor
             plan.FuelPurpose = FuelPurposeMidRun;
             plan.TurnBeforeBoard = false;
             plan.RefuelBeforeBoard = false;
+            plan.LayingUp = false;
             plan.OpposeReady = false;
             plan.OpposeClearedAt = "";
             WaypointQueueGuard.Setup(Patcher.Harmony);
@@ -252,6 +257,7 @@ namespace Conductor
             plan.FuelPurpose = FuelPurposeMidRun;
             plan.TurnBeforeBoard = false;
             plan.RefuelBeforeBoard = false;
+            plan.LayingUp = false;
             plan.OpposeReady = false;
             plan.OpposeClearedAt = "";
             WaypointQueueGuard.Setup(Patcher.Harmony);
@@ -429,7 +435,21 @@ namespace Conductor
             if (!moved)
             {
                 if (!plan.ParkedUp && plan.ParkSpot.Length > 0)
+                {
+                    PassengerStop stop = StationStop(plan) ?? (route.Count > 0 ? route[0].Stop : null);
+                    if (plan.TurnOnWyes && stop != null)
+                    {
+                        Location? spot = Layover.FindSpot(loco, stop, out string where, out BodyToward bodyToward, out HashSet<TrackSegment> trackSegs);
+                        if (spot.HasValue)
+                        {
+                            plan.ParkSpot = Graph.LocationToString(spot.Value);
+                            plan.ParkedAt = where;
+                            IssueLayoverWaypoint(loco, plan, stop, route, spot.Value, bodyToward, trackSegs, where);
+                            return;
+                        }
+                    }
                     Order(loco, plan, new OrderWaypoint(plan.ParkSpot, null), plan.SpeedMph);
+                }
                 return;
             }
             plan.ParkSpot = "";
@@ -569,18 +589,13 @@ namespace Conductor
                     if (!plan.ParkedUp)
                     {
                         PassengerStop stop = StationStop(plan) ?? route[0].Stop;
-                        Location? spot = Layover.FindSpot(loco, stop, out string where);
+                        Location? spot = Layover.FindSpot(loco, stop, out string where, out BodyToward bodyToward, out HashSet<TrackSegment> trackSegs);
                         plan.ParkSpot = spot.HasValue ? Graph.LocationToString(spot.Value) : "";
                         plan.ParkedAt = where;
                         if (spot.HasValue)
-                        {
-                            Send(loco, plan, spot.Value);
-                            plan.Status = $"Going to park for the night {where}";
-                        }
+                            IssueLayoverWaypoint(loco, plan, stop, route, spot.Value, bodyToward, trackSegs, where);
                         else
-                        {
                             plan.ParkedUp = true;
-                        }
                     }
                     break;
             }
@@ -662,6 +677,7 @@ namespace Conductor
             plan.FuelPurpose = FuelPurposeMidRun;
             plan.TurnBeforeBoard = false;
             plan.RefuelBeforeBoard = false;
+            plan.LayingUp = false;
             plan.OpposeReady = false;
             plan.OpposeClearedAt = "";
             Journal.Info($"Conductor: {loco.DisplayName} Turn Back: heading back to {target.DisplayName}, then on toward {End(route, plan.Direction)}.");
@@ -705,10 +721,13 @@ namespace Conductor
                 plan.TurnMoves = null;
                 plan.Turned = false;
                 plan.TurnPending = true;
-                if (plan.TurnBeforeBoard)
-                    TryTurnBeforeBoard(loco, plan, Route(plan));
+                List<Station> savedRoute = Route(plan);
+                if (plan.LayingUp)
+                    StartLayover(loco, plan, StationStop(plan) ?? (savedRoute.Count > 0 ? savedRoute[0].Stop : null), skipRefuel: true, skipTurn: false);
+                else if (plan.TurnBeforeBoard)
+                    TryTurnBeforeBoard(loco, plan, savedRoute);
                 else
-                    Leave(loco, plan, Route(plan));
+                    Leave(loco, plan, savedRoute);
                 return;
             }
             WaypointQueueGuard.Setup(Patcher.Harmony);
@@ -777,6 +796,8 @@ namespace Conductor
         {
             Station station = route.FirstOrDefault(s => s.Id == plan.Station);
             if (station != null && plan.MeetTrains && LookAhead(loco, plan))
+                return;
+            if (ae.Orders.Waypoint.HasValue && TryBypassBlocker(loco, ae))
                 return;
             if (station == null)
             {
@@ -978,15 +999,15 @@ namespace Conductor
 
         // Whether arriving at an end station should unload first, turn empty on its wye/loop, and pull
         // back into the platform before boarding passengers for the return run.
-        private static bool NeedsEndTurn(BaseLocomotive loco, Plan plan, PassengerStop stop, List<Station> route)
+        private static bool NeedsEndTurn(BaseLocomotive loco, Plan plan, PassengerStop stop, List<Station> route, bool ignoreLayingUp = false)
         {
-            if (!plan.TurnOnWyes || plan.LayingUp)
+            if (!plan.TurnOnWyes || (!ignoreLayingUp && plan.LayingUp))
                 return false;
             int i = route.FindIndex(s => s.Id == stop.identifier);
             bool atEnd = plan.Timetable ? i == 0 : (i == 0 || i == route.Count - 1);
             if (!atEnd)
                 return false;
-            PassengerStop next = Next(plan, route, stop.identifier);
+            PassengerStop next = NextForLayup(plan, route, stop);
             if (next == null)
                 return false;
             Graph graph = Graph.Shared;
@@ -1003,9 +1024,25 @@ namespace Conductor
             bool facing = Fuel.Flat(front, toward) < Fuel.Flat(back, toward);
             if (atFront && facing)
                 return false;
-            if (!facing && !Wyes.All().Any(w => w.StopId == stop.identifier && Fuel.Flat(w.Center, front) < 3000f))
+            float wyeRange = plan.LayingUp ? 5000f : 3000f;
+            if (!facing && !Wyes.All().Any(w => w.StopId == stop.identifier && Fuel.Flat(w.Center, front) < wyeRange))
                 return false;
             return true;
+        }
+
+        // Next station after `stop` on the outgoing leg, without mutating `plan.Direction`.
+        private static PassengerStop NextForLayup(Plan plan, List<Station> route, PassengerStop stop)
+        {
+            if (stop == null || route == null || route.Count < 2)
+                return null;
+            int i = route.FindIndex(s => s.Id == stop.identifier);
+            if (i < 0)
+                return null;
+            if (plan.Timetable)
+                return i + 1 < route.Count ? route[i + 1].Stop : null;
+            int dir = i == 0 ? 1 : i == route.Count - 1 ? -1 : plan.Direction;
+            int n = i + dir;
+            return n >= 0 && n < route.Count ? route[n].Stop : null;
         }
 
         // At the end of a timetable train's run, the next train must be due away no earlier than this
@@ -1604,7 +1641,8 @@ namespace Conductor
             float length = AutoEngineerPlanner.CalculateTotalLength(train);
             // Only this station's own wye, not one out past the next station.
             string stationId = plan.Station;
-            Wye wye = Wyes.All().Where(w => w.StopId == stationId && Fuel.Flat(w.Center, front) < 3000f).OrderBy(w => Fuel.Flat(w.Center, front)).FirstOrDefault();
+            float wyeRange = plan.LayingUp ? 5000f : 3000f;
+            Wye wye = Wyes.All().Where(w => w.StopId == stationId && Fuel.Flat(w.Center, front) < wyeRange).OrderBy(w => Fuel.Flat(w.Center, front)).FirstOrDefault();
             string wyes = string.Join(", ", Wyes.All().Select(w => $"{w.Name} ({w.StopId}, {Fuel.Flat(w.Center, front):0} m off, tail {w.TailRoom:0} m)"));
             Journal.Info($"Conductor: {loco.DisplayName} wye check at {stationId} for {next.DisplayName}: engine front {Fuel.Flat(front, toward):0} m and back {Fuel.Flat(back, toward):0} m from the next platform (facing {facing}), "
                 + $"engine end {Fuel.Flat(front, toward):0} m vs far end {Fuel.Flat(farEnd, toward):0} m (engine at front {atFront}), train {length:0} m; "
@@ -1714,7 +1752,7 @@ namespace Conductor
                 WaypointEnd arrivingEnd = PosedWaypoint.ToWaypointEnd(wantEnd);
 
                 var candidates = new List<(Location mark, BodyToward body, List<JunctionTurn> turns, string note, string label)>();
-                if (plan.TurnBeforeBoard && here != null && frontEnd
+                if ((plan.TurnBeforeBoard || plan.LayingUp) && here != null && frontEnd
                     && Platforms.TryDepartingSpot(here, next, loco, plan.PreferSidings, plan.TrackFor(here.identifier),
                         front, out Location platMark, out BodyToward platBody, out bool platSiding, out List<JunctionTurn> platTurns))
                 {
@@ -1900,7 +1938,9 @@ namespace Conductor
                     plan.Parked = StepKind(steps[next]) == "replan";
                     plan.Turned = false;
                     plan.TurnPending = true;
-                    if (plan.TurnBeforeBoard)
+                    if (plan.LayingUp)
+                        StartLayover(loco, plan, route.FirstOrDefault(s => s.Id == plan.Station)?.Stop ?? StationStop(plan), skipRefuel: true, skipTurn: false);
+                    else if (plan.TurnBeforeBoard)
                         TryTurnBeforeBoard(loco, plan, route);
                     else
                         Leave(loco, plan, route);
@@ -1912,13 +1952,19 @@ namespace Conductor
                 return;
             }
             plan.TurnMoves = null;
-            PassengerStop after = Next(plan, route, plan.Station);
+            PassengerStop after = NextForLayup(plan, route, route.FirstOrDefault(s => s.Id == plan.Station)?.Stop ?? StationStop(plan)) ?? Next(plan, route, plan.Station);
             Location? platform = after != null ? Platform(after, loco) : null;
             if (platform != null)
             {
                 Vector3 toward = Graph.Shared.GetPosition(platform.Value);
                 bool facing = Fuel.Flat(Graph.Shared.GetPosition(loco.LocationF), toward) < Fuel.Flat(Graph.Shared.GetPosition(loco.LocationR), toward);
                 Journal.Info($"Conductor: {loco.DisplayName} turn done; engine {(facing ? "faces" : "does NOT face")} {after.DisplayName}.");
+            }
+            if (plan.LayingUp)
+            {
+                PassengerStop here = route.FirstOrDefault(s => s.Id == plan.Station)?.Stop ?? StationStop(plan);
+                StartLayover(loco, plan, here, skipRefuel: true, skipTurn: true);
+                return;
             }
             if (plan.TurnBeforeBoard)
             {
@@ -2184,7 +2230,7 @@ namespace Conductor
         }
 
         // Off to park for the night, or staying put at the station.
-        private static void StartLayover(BaseLocomotive loco, Plan plan, PassengerStop stop, bool skipRefuel = false)
+        private static void StartLayover(BaseLocomotive loco, Plan plan, PassengerStop stop, bool skipRefuel = false, bool skipTurn = false)
         {
             if (!skipRefuel && plan.RefuelBeforeLayup && stop != null)
             {
@@ -2201,17 +2247,19 @@ namespace Conductor
                     return;
                 }
             }
-            plan.Phase = Phase.Layover;
-            plan.ParkedUp = false;
+            if (stop != null)
+                plan.Station = stop.identifier;
+            plan.LayingUp = true;
             plan.OpposeReady = false;
             plan.OpposeClearedAt = "";
-            plan.Since = TimeWeather.Now.TotalSeconds;
 
             if (WaypointQueueGuard.HasPlusApi && !string.IsNullOrEmpty(plan.LayupRouteId))
             {
+                plan.Phase = Phase.Layover;
                 plan.ParkedUp = true;
                 plan.ParkSpot = "";
                 plan.ParkedAt = "via Waypoint Queue Plus route";
+                plan.Since = TimeWeather.Now.TotalSeconds;
                 plan.Status = "Running layup route in Waypoint Queue Plus";
                 if (WaypointQueueGuard.StartRouteForConductor(loco, plan.LayupRouteId, resumeWhenDone: true))
                 {
@@ -2222,14 +2270,288 @@ namespace Conductor
                 plan.ParkedUp = false;
             }
 
-            Location? spot = Layover.FindSpot(loco, stop, out string where);
-            plan.ParkSpot = spot.HasValue ? Graph.LocationToString(spot.Value) : "";
+            List<Station> route = Route(plan);
+            string where = "where it stands";
+            BodyToward bodyToward = BodyToward.Unspecified;
+            HashSet<TrackSegment> trackSegs = null;
+            Location? spot = stop != null ? Layover.FindSpot(loco, stop, out where, out bodyToward, out trackSegs) : null;
+            if (spot.HasValue)
+            {
+                if (TryPlanPosedLayover(loco, plan, stop, route, spot.Value, bodyToward, trackSegs, out OrderWaypoint posedOrder, out bool alreadyPositioned, out bool turnsOnWay))
+                {
+                    plan.Phase = Phase.Layover;
+                    plan.Since = TimeWeather.Now.TotalSeconds;
+                    plan.ParkedAt = where;
+                    if (alreadyPositioned)
+                    {
+                        plan.ParkedUp = true;
+                        plan.ParkSpot = "";
+                        plan.Status = $"Laid up {where} until {ResumeText(plan)}";
+                        Journal.Info($"Conductor: {loco.DisplayName} already parked {where} facing ready for morning service.");
+                        Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} is done for the night and laid up {where} until {ResumeText(plan)}.");
+                        return;
+                    }
+                    plan.ParkedUp = false;
+                    plan.ParkSpot = Graph.LocationToString(spot.Value);
+                    Order(loco, plan, posedOrder, plan.SpeedMph);
+                    plan.Status = turnsOnWay ? $"Turning and going to park for the night {where}" : $"Going to park for the night {where}";
+                    Journal.Info($"Conductor: {loco.DisplayName} laying up for the night {where}{(turnsOnWay ? " (turning on the way)" : "")}.");
+                    Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} is done for the night and will lay up {where} until {ResumeText(plan)}.");
+                    return;
+                }
+                // Whole-train posed layover wasn't available (e.g. train too long for the wye tail,
+                // or pushing): turn first at the local wye, then park in the turned orientation.
+                if (!skipTurn && plan.TurnOnWyes && stop != null && NeedsEndTurn(loco, plan, stop, route, ignoreLayingUp: true)
+                    && OtherTurningAt(loco, stop.identifier) == null)
+                {
+                    PassengerStop next = NextForLayup(plan, route, stop);
+                    if (next != null)
+                    {
+                        plan.TurnBeforeBoard = false;
+                        plan.Turned = true;
+                        string note = StartTurn(loco, plan, next, out _);
+                        if (note == null)
+                        {
+                            Journal.Info($"Conductor: {loco.DisplayName} turning at {stop.DisplayName} before laying up {where}.");
+                            return;
+                        }
+                    }
+                }
+            }
+            else if (!skipTurn && plan.TurnOnWyes && stop != null && NeedsEndTurn(loco, plan, stop, route, ignoreLayingUp: true)
+                && OtherTurningAt(loco, stop.identifier) == null)
+            {
+                PassengerStop next = NextForLayup(plan, route, stop);
+                if (next != null)
+                {
+                    plan.TurnBeforeBoard = false;
+                    plan.Turned = true;
+                    string note = StartTurn(loco, plan, next, out _);
+                    if (note == null)
+                    {
+                        Journal.Info($"Conductor: {loco.DisplayName} turning at {stop.DisplayName} before laying up for the night.");
+                        return;
+                    }
+                }
+            }
+
+            plan.Phase = Phase.Layover;
+            plan.ParkedUp = false;
+            plan.Since = TimeWeather.Now.TotalSeconds;
             plan.ParkedAt = where;
             if (spot.HasValue)
+            {
+                plan.ParkSpot = Graph.LocationToString(spot.Value);
                 Send(loco, plan, spot.Value);
-            plan.Status = $"Going to park for the night {where}";
+            }
+            else if (stop != null && !AtStation(loco, stop))
+            {
+                Location? backToStop = Platform(stop, loco);
+                if (backToStop.HasValue)
+                {
+                    plan.ParkSpot = Graph.LocationToString(backToStop.Value);
+                    Send(loco, plan, backToStop.Value);
+                }
+                else
+                {
+                    plan.ParkSpot = "";
+                    plan.ParkedUp = true;
+                }
+            }
+            else
+            {
+                plan.ParkSpot = "";
+                plan.ParkedUp = true;
+            }
+            plan.Status = plan.ParkedUp ? $"Laid up {where} until {ResumeText(plan)}" : $"Going to park for the night {where}";
             Journal.Info($"Conductor: {loco.DisplayName} laying up for the night {where}.");
             Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} is done for the night and will lay up {where} until {ResumeText(plan)}.");
+        }
+
+        // Issues a layover parking waypoint, using a posed waypoint when Turn on Wyes is enabled so
+        // the train parks facing the right way for morning service (and won't un-turn through a wye).
+        private static void IssueLayoverWaypoint(BaseLocomotive loco, Plan plan, PassengerStop stop, List<Station> route,
+            Location spot, BodyToward bodyToward, HashSet<TrackSegment> trackSegs, string where)
+        {
+            if (TryPlanPosedLayover(loco, plan, stop, route, spot, bodyToward, trackSegs, out OrderWaypoint posedOrder, out bool alreadyPositioned, out bool turnsOnWay))
+            {
+                if (alreadyPositioned)
+                {
+                    plan.ParkedUp = true;
+                    plan.ParkSpot = "";
+                    plan.Status = $"Laid up {where} until {ResumeText(plan)}";
+                    return;
+                }
+                Order(loco, plan, posedOrder, plan.SpeedMph);
+                plan.Status = turnsOnWay ? $"Turning and going to park for the night {where}" : $"Going to park for the night {where}";
+                return;
+            }
+            Send(loco, plan, spot);
+            plan.Status = $"Going to park for the night {where}";
+        }
+
+        // Plans a posed waypoint onto the overnight parking spot so that when the train wakes up and
+        // heads to `stop` in the morning, the engine leads and faces the next station on the run.
+        private static bool TryPlanPosedLayover(BaseLocomotive loco, Plan plan, PassengerStop stop, List<Station> route,
+            Location spot, BodyToward bodyToward, HashSet<TrackSegment> trackSegs,
+            out OrderWaypoint posedOrder, out bool alreadyPositioned, out bool turnsOnWay)
+        {
+            posedOrder = default;
+            alreadyPositioned = false;
+            turnsOnWay = false;
+            if (!plan.TurnOnWyes || stop == null || bodyToward == BodyToward.Unspecified || !FrontOutermost(loco))
+                return false;
+            PassengerStop next = NextForLayup(plan, route, stop);
+            if (next == null)
+                return false;
+            try
+            {
+                Graph graph = Graph.Shared;
+                List<Car> train = loco.EnumerateCoupled().ToList();
+                float length = AutoEngineerPlanner.CalculateTotalLength(train);
+                bool? wantFrontAtSpot = DesiredLayoverEnd(graph, loco, plan, stop, next, spot, bodyToward, trackSegs, length);
+                if (!wantFrontAtSpot.HasValue)
+                    return false;
+                ConsistEnd front = PosedWaypoint.FrontEnd(loco);
+                ConsistEnd wantEnd = wantFrontAtSpot.Value ? front : (front == ConsistEnd.A ? ConsistEnd.B : ConsistEnd.A);
+                WaypointEnd arrivingEnd = PosedWaypoint.ToWaypointEnd(wantEnd);
+
+                float plainDist = 0f;
+                bool forward = new AutoEngineerPersistence(loco.KeyValueObject).Orders.Forward;
+                LogRouteRefusals.Suppress = true;
+                try
+                {
+                    AutoEngineerPlanner.TryPlanRoute(loco, train, length, forward,
+                        new OrderWaypoint(Graph.LocationToString(spot), null), graph,
+                        out _, out _, out _, out plainDist, out _);
+                }
+                finally
+                {
+                    LogRouteRefusals.Suppress = false;
+                }
+
+                Vector3 locoPos = graph.GetPosition(loco.LocationF);
+                Vector3 spotPos = graph.GetPosition(spot);
+                Wye nearWye = Wyes.All()
+                    .Where(w => w.StopId == stop.identifier || Fuel.Flat(w.Center, spotPos) < 1500f)
+                    .OrderBy(w => Fuel.Flat(w.Center, locoPos))
+                    .FirstOrDefault();
+                float maxDist;
+                if (nearWye != null)
+                {
+                    float wyeExtra = nearWye.Loop != null ? Mathf.Max(nearWye.Size, nearWye.LoopLength) : nearWye.Size + 2f * length;
+                    maxDist = Mathf.Max(plainDist + 2500f, Fuel.Flat(locoPos, nearWye.Center) + Fuel.Flat(nearWye.Center, spotPos) + wyeExtra + 2500f);
+                }
+                else
+                {
+                    // No local wye: preserve orientation if directly reachable, don't detour miles away.
+                    maxDist = plainDist > 0f ? plainDist + 500f : 3000f;
+                }
+
+                List<JunctionTurn> preferred = Platforms.BuildBodyTurns(graph, spot, bodyToward, length, trackSegs);
+                if (!PlanPose(loco, spot, arrivingEnd, bodyToward, preferred, out OrderWaypoint planned, out float poseDist, out string msg))
+                {
+                    if (msg != null && msg.IndexOf("Already positioned", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        alreadyPositioned = true;
+                        return true;
+                    }
+                    Journal.Info($"Conductor: {loco.DisplayName} posed layover unavailable: {msg}");
+                    return false;
+                }
+                if (poseDist > maxDist)
+                {
+                    Journal.Info($"Conductor: {loco.DisplayName} posed layover rejected: route too long ({poseDist:0} m > {maxDist:0} m).");
+                    return false;
+                }
+                turnsOnWay = plainDist > 0f && poseDist > plainDist + 100f;
+                posedOrder = planned;
+                Journal.Info($"Conductor: {loco.DisplayName} posed layover planned ({poseDist:0} m <= {maxDist:0} m, plain {plainDist:0} m, frontAtSpot {wantFrontAtSpot.Value}): {planned}");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Journal.Warning($"Conductor: {loco.DisplayName} posed layover planning failed: {ex.Message}");
+                return false;
+            }
+        }
+
+        // Simulates the morning move from the parked consist `[onMark .. atFarEnd]` to `startStop` to
+        // determine whether the locomotive's front end should be placed at `spot` (`true`) or at the
+        // opposite end of the parked consist (`false`) so the engine leads facing `nextStop` in the morning.
+        private static bool? DesiredLayoverEnd(Graph graph, BaseLocomotive loco, Plan plan,
+            PassengerStop startStop, PassengerStop nextStop, Location spot, BodyToward bodyToward,
+            HashSet<TrackSegment> trackSegs, float length)
+        {
+            TrackSegment.End bodySide = WaypointPose.ToSegmentEnd(bodyToward);
+            List<JunctionTurn> preferred = Platforms.BuildBodyTurns(graph, spot, bodyToward, length, trackSegs);
+            Location intoBody = WaypointPose.IntoBody(spot, bodySide);
+            PlacementResult placement = TrackPlacement.Walk(graph, intoBody, length, preferred, null, null);
+            if (!placement.IsComplete)
+                placement = TrackPlacement.Walk(graph, intoBody, length, null, null, null);
+            if (!placement.IsComplete)
+                return null;
+
+            Location startPlat;
+            Vector3 departDir;
+            if (Platforms.TryDepartingSpot(startStop, nextStop, loco, plan.PreferSidings, plan.TrackFor(startStop.identifier),
+                ConsistEnd.A, out Location platMark, out BodyToward platBody, out _, out _))
+            {
+                startPlat = platMark;
+                Vector3 markPos = graph.GetPosition(platMark);
+                Vector3 bodyPos = graph.GetPosition(graph.LocationByMoving(WaypointPose.IntoBody(platMark, platBody), 5f, false, true));
+                departDir = markPos - bodyPos;
+            }
+            else
+            {
+                Location? fallback = Platform(startStop, loco);
+                if (!fallback.HasValue)
+                    return null;
+                startPlat = fallback.Value;
+                departDir = Center(nextStop) - Center(startStop);
+            }
+            departDir.y = 0f;
+            if (departDir.sqrMagnitude < 1e-4f)
+                return null;
+
+            // Hypothetical consist with ConsistEnd.A at `spot` (`onMark`) and ConsistEnd.B at `placement.FarEnd`.
+            Location onMark = spot.WithEnd(bodySide);
+            Location atFarEnd = placement.FarEnd;
+            var stepsA = new List<RouteSearch.Step>();
+            var stepsB = new List<RouteSearch.Step>();
+            bool okA = graph.FindRoute(onMark, startPlat, HeuristicCosts.AutoEngineer, stepsA, out _, false, length, 0f, 5000, null, null, null, false, ConsistEnd.A) && stepsA.Count >= 2;
+            bool okB = graph.FindRoute(atFarEnd, startPlat, HeuristicCosts.AutoEngineer, stepsB, out _, false, length, 0f, 5000, null, null, null, false, ConsistEnd.B) && stepsB.Count >= 2;
+            if (!okA && !okB)
+                return null;
+            List<RouteSearch.Step> chosen;
+            if (okA && okB)
+                chosen = stepsA.Sum(s => Mathf.Abs(s.Distance)) <= stepsB.Sum(s => Mathf.Abs(s.Distance)) ? stepsA : stepsB;
+            else
+                chosen = okA ? stepsA : stepsB;
+
+            RouteSearch.Step last = chosen[chosen.Count - 1];
+            Vector3 arrivalDir = Vector3.zero;
+            for (int j = chosen.Count - 2; j >= 0; j--)
+            {
+                if (chosen[j].LeadingEnd != last.LeadingEnd)
+                    break;
+                Vector3 diff = last.Position - chosen[j].Position;
+                diff.y = 0f;
+                if (diff.sqrMagnitude > 0.25f)
+                {
+                    arrivalDir = diff;
+                    break;
+                }
+            }
+            if (arrivalDir.sqrMagnitude < 1e-4f)
+                return null;
+            float dot = arrivalDir.x * departDir.x + arrivalDir.z * departDir.z;
+            if (Mathf.Abs(dot) < 1e-3f)
+                return null;
+            // If dot > 0, `last.LeadingEnd` arrives facing `departDir` (so it must be the locomotive front);
+            // otherwise `last.LeadingEnd.Flipped()` arrives facing `departDir`.
+            ConsistEnd frontEnd = dot > 0f ? last.LeadingEnd : last.LeadingEnd.Flipped();
+            return frontEnd == ConsistEnd.A;
         }
 
         // Parked for the night; in the morning, back to the station to pick up passengers.
@@ -2237,6 +2559,8 @@ namespace Conductor
         {
             if (!plan.ParkedUp)
             {
+                if (ae.Orders.Waypoint.HasValue && TryBypassBlocker(loco, ae))
+                    return;
                 if (ae.Orders.Waypoint.HasValue && loco.IsStopped(2f))
                 {
                     double now = TimeWeather.Now.TotalSeconds;
@@ -2251,13 +2575,14 @@ namespace Conductor
                         PassengerStop stop = StationStop(plan) ?? (route.Count > 0 ? route[0].Stop : null);
                         string wasWhere = plan.ParkedAt;
                         string altWhere = null;
-                        Location? alt = stop != null ? Layover.FindSpot(loco, stop, out altWhere, excludeSpot: plan.ParkSpot) : null;
+                        BodyToward altBody = BodyToward.Unspecified;
+                        HashSet<TrackSegment> altSegs = null;
+                        Location? alt = stop != null ? Layover.FindSpot(loco, stop, out altWhere, out altBody, out altSegs, excludeSpot: plan.ParkSpot) : null;
                         if (alt.HasValue)
                         {
                             plan.ParkSpot = Graph.LocationToString(alt.Value);
                             plan.ParkedAt = altWhere;
-                            Send(loco, plan, alt.Value);
-                            plan.Status = $"Going to park for the night {altWhere}";
+                            IssueLayoverWaypoint(loco, plan, stop, route, alt.Value, altBody, altSegs, altWhere);
                             Journal.Info($"Conductor: {loco.DisplayName} blocked heading to {wasWhere}; parking {altWhere} instead.");
                             Multiplayer.Broadcast($"Conductor: {Hyperlink.To(loco)} couldn't get into {wasWhere} (blocked); parking {altWhere} instead.");
                             return;
@@ -2332,6 +2657,42 @@ namespace Conductor
             if (!plan.Timetable && (si == 0 || si == route.Count - 1))
                 plan.Direction = si == 0 ? -1 : 1;
             Head(loco, plan, startStop);
+        }
+
+        // Every few seconds while running on a waypoint: if another train/car is blocking our
+        // stale cached Auto Engineer route ahead (e.g. an MOW train that backed into a siding area
+        // and stopped on our track) and a clear bypass route exists around it via an open parallel
+        // track, force the Auto Engineer to rebuild its route smoothly onto the open track.
+        private static readonly System.Reflection.MethodInfo RebuildRouteMethod =
+            HarmonyLib.AccessTools.Method(typeof(AutoEngineerPlanner), "UpdateWaypointRouteIfNeeded", new[] { typeof(bool), typeof(float) });
+
+        private bool TryBypassBlocker(BaseLocomotive loco, AutoEngineerOrdersHelper ae)
+        {
+            if (!ae.Orders.Waypoint.HasValue || loco.AutoEngineerPlanner == null)
+                return false;
+            float now = Time.realtimeSinceStartup;
+            if (_bypassAt.TryGetValue(loco.id, out float rebuiltAt) && now - rebuiltAt < 15f)
+                return false;
+            if (_bypassCheck.TryGetValue(loco.id, out float lastCheck) && now - lastCheck < LookEvery)
+                return false;
+            _bypassCheck[loco.id] = now;
+            if (!Meets.HasBypassRoute(loco, ae.Orders.Waypoint.Value, out string blocker))
+                return false;
+            _bypassAt[loco.id] = now;
+            Journal.Info($"Conductor: {loco.DisplayName}'s cached route is blocked by {blocker}; rerouting around it.");
+            if (RebuildRouteMethod != null)
+            {
+                RebuildRouteMethod.Invoke(loco.AutoEngineerPlanner, new object[] { true, 0f });
+            }
+            else
+            {
+                OrderWaypoint wpt = ae.Orders.Waypoint.Value;
+                int mph = ae.Orders.MaxSpeedMph;
+                ae.ClearWaypoint();
+                HarmonyLib.AccessTools.Method(typeof(AutoEngineerPlanner), "ClearRoute")?.Invoke(loco.AutoEngineerPlanner, null);
+                ae.SetOrdersValue(AutoEngineerMode.Waypoint, null, mph, null, wpt);
+            }
+            return true;
         }
 
         // Every few seconds on the way to a station: a train coming the other way? Then into a passing
@@ -2595,7 +2956,11 @@ namespace Conductor
                 return;
             }
             if (!loco.IsStopped(2f) || ae.Orders.Waypoint.HasValue)
+            {
+                if (ae.Orders.Waypoint.HasValue)
+                    TryBypassBlocker(loco, ae);
                 return;
+            }
             string what = Fuel.Describe(loader.load.id).ToLowerInvariant();
             if (Fuel.LinedUp(loco, loader))
             {

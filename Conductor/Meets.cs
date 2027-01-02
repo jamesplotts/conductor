@@ -267,6 +267,7 @@ namespace Conductor
             float theirSpeed = Speed(other);
 
             // Already standing in a siding the other train runs around: wait here.
+            Meet holdInHere = null;
             if (loco.VelocityMphAbs < 5f)
             {
                 Loop here = Turns.StandingIn(graph, train);
@@ -281,6 +282,11 @@ namespace Conductor
                     siding.UnionWith(here.Around.Select(a => a.segment));
                     if (theyGoRound && !theyHitUs)
                         return new Meet { Other = other, Spot = null, Siding = siding, Where = Near(here.Center), OnSiding = true };
+                    // If the other train opposes us on the single track ahead but stops or turns off
+                    // before reaching this loop, hold here rather than leaving into single track or
+                    // backing out to a siding behind us.
+                    if (!theyGoRound && !theyHitUs)
+                        holdInHere = new Meet { Other = other, Spot = null, Siding = siding, Where = Near(here.Center), OnSiding = true, Detail = "holding in loop until the single track ahead clears" };
                     // They're coming onto the track this train stands on (at a station with a track
                     // behind it, say) and not the other one: move over to the other track only when
                     // the other track is clear and the oncoming train is still far enough from the loop
@@ -362,6 +368,8 @@ namespace Conductor
             }
             if (options.Count == 0)
             {
+                if (holdInHere != null)
+                    return holdInHere;
                 why = "there's no passing siding between them that fits the train";
                 return null;
             }
@@ -378,11 +386,12 @@ namespace Conductor
             why = null;
             Meet mine = Behind(graph, loco, train, ours, other, theirPath, out float myDist);
             bool relaxed = false;
-            if (mine == null)
+            bool deadlocked = mine == null && IsHeadOnDeadlock(graph, loco, ours, theirs, theirPath);
+            if (deadlocked)
             {
-                // Head-on deadlock: stopped facing the other train, its way on is truncated at
-                // our position, so it runs through no siding behind it. Off the main is the
-                // point: retry relaxed and let the nearer (or lower-id) train back into one.
+                // Head-on deadlock: stopped or close on single track facing the other train, whose
+                // way on is truncated at our position so it runs through no siding behind us. Off
+                // the main is the point: retry relaxed and let the nearer (or lower-id) train back up.
                 mine = Behind(graph, loco, train, ours, other, theirPath, out myDist, relaxed: true);
                 relaxed = mine != null;
             }
@@ -402,12 +411,47 @@ namespace Conductor
             }
             if (mine == null)
             {
-                why = "there's no passing siding between them, or behind it, that fits the train";
+                if (deadlocked)
+                    why = "there's no passing siding between them, or behind it, that fits the train";
                 return null;
             }
             mine.Detail = $"backing {myDist:0} m into the siding behind: {mine.Detail}";
             Journal.Info($"Conductor: {loco.DisplayName} has no siding ahead to meet {other.DisplayName}; backing into the one behind at {mine.Where}.");
             return mine;
+        }
+
+        // True when we're actually blocked/deadlocked or closing in on `other` on single track (so a
+        // relaxed backup into a siding behind us is warranted), rather than `other` simply switching
+        // or backing into a spur a mile ahead of us while we're rolling along.
+        private static bool IsHeadOnDeadlock(Graph graph, BaseLocomotive loco, List<Leg> ours, List<Car> theirs, List<Leg> theirPath)
+        {
+            if (loco.IsStopped(2f))
+                return true;
+            if (theirs != null)
+            {
+                var theirCarSegs = new HashSet<TrackSegment>();
+                foreach (Car c in theirs)
+                {
+                    if (c.LocationF.segment != null) theirCarSegs.Add(c.LocationF.segment);
+                    if (c.LocationR.segment != null) theirCarSegs.Add(c.LocationR.segment);
+                }
+                foreach (Leg leg in ours)
+                {
+                    if (leg.At > 500f)
+                        break;
+                    if (leg.Segment != null && theirCarSegs.Contains(leg.Segment))
+                        return true;
+                }
+            }
+            if (theirPath != null && theirPath.Count > 0)
+            {
+                Leg last = theirPath[theirPath.Count - 1];
+                Vector3 endPos = last.Exit != null ? last.Exit.Position
+                    : last.Segment != null ? (last.Segment.a.Position + last.Segment.b.Position) * 0.5f : Vector3.zero;
+                if (endPos != Vector3.zero && Fuel.Flat(graph.GetPosition(loco.LocationF), endPos) < 250f)
+                    return true;
+            }
+            return false;
         }
 
         // The nearest passing siding behind the train that it fits in, with the other train's way
@@ -700,6 +744,105 @@ namespace Conductor
 
         // Whether the Auto Engineer currently holds a planned route for this locomotive.
         public static bool HasRoute(BaseLocomotive loco) => RouteOf(loco, 50f) != null;
+
+        // Whether `loco`'s current cached Auto Engineer route has another train/car sitting on it
+        // (or fouling a switch along it) within 800 m ahead, AND a fresh car-aware route to `waypoint`
+        // exists that genuinely goes around those blocking cars without a wild detour. Railroader's
+        // AutoEngineerPlanner does not auto-rebuild a cached route while the train is still on it,
+        // so without this check a train will follow a backing MOW train into a siding area and wait
+        // behind its bumper forever instead of taking the open parallel track.
+        public static bool HasBypassRoute(BaseLocomotive loco, OrderWaypoint waypoint, out string blockerName)
+        {
+            blockerName = null;
+            Graph graph = Graph.Shared;
+            if (graph == null || TrainController.Shared == null)
+                return false;
+            List<Leg> cached = RouteOf(loco, 800f, untilReversal: false);
+            if (cached == null || cached.Count == 0)
+                return false;
+
+            List<Car> mine = loco.EnumerateCoupled().ToList();
+            var mineSet = new HashSet<Car>(mine);
+            var cachedSegs = new HashSet<TrackSegment>();
+            var cachedSwitches = new HashSet<TrackNode>();
+            foreach (Leg leg in cached)
+            {
+                if (leg.Segment != null)
+                    cachedSegs.Add(leg.Segment);
+                if (leg.Exit != null && graph.IsSwitch(leg.Exit))
+                    cachedSwitches.Add(leg.Exit);
+            }
+
+            bool locoStopped = loco.IsStopped(2f);
+            var blockerSegs = new HashSet<TrackSegment>();
+            foreach (Car c in TrainController.Shared.Cars)
+            {
+                if (c == null || c.IsInBardo || mineSet.Contains(c))
+                    continue;
+                if (!locoStopped && Mathf.Abs(c.velocity) >= 1f)
+                    continue;
+                bool onCached = (c.LocationF.segment != null && cachedSegs.Contains(c.LocationF.segment))
+                    || (c.LocationR.segment != null && cachedSegs.Contains(c.LocationR.segment));
+                bool foulsCached = !onCached && cachedSwitches.Count > 0 && cachedSwitches.Any(sw => FoulsSwitch(graph, sw, new List<Car> { c }));
+                if (!onCached && !foulsCached)
+                    continue;
+                if (blockerName == null)
+                    blockerName = c.DisplayName;
+                if (c.LocationF.segment != null) blockerSegs.Add(c.LocationF.segment);
+                if (c.LocationR.segment != null) blockerSegs.Add(c.LocationR.segment);
+            }
+            if (blockerSegs.Count == 0)
+                return false;
+
+            float cachedFullDist = FullRouteDistance(loco);
+            float length = AutoEngineerPlanner.CalculateTotalLength(mine);
+            bool forward = new AutoEngineerPersistence(loco.KeyValueObject).Orders.Forward;
+            List<RouteSearch.Step> freshSteps;
+            float freshDist;
+            bool ok;
+            LogRouteRefusals.Suppress = true;
+            try
+            {
+                ok = AutoEngineerPlanner.TryPlanRoute(loco, mine, length, forward, waypoint, graph,
+                    out _, out freshSteps, out _, out freshDist, out _);
+            }
+            catch (System.Exception)
+            {
+                return false;
+            }
+            finally
+            {
+                LogRouteRefusals.Suppress = false;
+            }
+            if (!ok || freshSteps == null || freshSteps.Count < 2)
+                return false;
+            if (cachedFullDist > 0f && freshDist > cachedFullDist + 2000f)
+                return false;
+
+            // Only rebuild if the fresh route actually avoids the blocking car segments.
+            for (int i = 1; i < freshSteps.Count; i++)
+            {
+                TrackSegment seg = freshSteps[i].Location.segment;
+                if (seg != null && blockerSegs.Contains(seg))
+                    return false;
+            }
+            return true;
+        }
+
+        private static float FullRouteDistance(BaseLocomotive loco)
+        {
+            AutoEngineerPlanner planner = loco.AutoEngineerPlanner;
+            if (planner == null)
+                return 0f;
+            List<RouteSearch.Step> route = RouteField(planner);
+            if (route == null || route.Count < 2)
+                return 0f;
+            int start = Mathf.Clamp(StartField(planner), 0, route.Count - 1);
+            float total = 0f;
+            for (int i = start + 1; i < route.Count; i++)
+                total += Mathf.Abs(route[i].Distance);
+            return total;
+        }
 
         // A waypoint train's route ahead: uses the Auto Engineer's live cached route when present and
         // not truncated right in front of a blocker; otherwise plans a car-ignoring route to its active
